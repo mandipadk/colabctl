@@ -35,7 +35,7 @@ def test_accelerator_coercion(gpu, expected):
     assert _accelerator(gpu) is expected
 
 
-@pytest.mark.parametrize("gpu", ["cpu", "", "tpu", "xyz", "rtx4090", "  t4  "])
+@pytest.mark.parametrize("gpu", ["", "tpu", "xyz", "rtx4090"])
 def test_accelerator_invalid_raises(gpu):
     with pytest.raises(ConfigurationError):
         _accelerator(gpu)
@@ -85,6 +85,8 @@ def test_session_dict_shape_and_cpu_label():
         "hardware": "CPU",  # NONE renders as CPU for humans/agents
         "variant": "DEFAULT",
         "status": "IDLE",
+        "high_memory": False,
+        "transport": None,
     }
     json.dumps(d)
 

@@ -1,8 +1,8 @@
 """``colabctl`` command-line interface (Typer), built on the SDK.
 
 Every command runs through the same :class:`ColabClient` the SDK exposes, so the
-CLI and library behave identically. ``--transport`` chooses ``cli`` (sanctioned
-default) or ``native`` (opt-in). The client factory is module-level so tests can
+CLI and library behave identically. ``--transport`` chooses how Colab is reached; the
+default works it out per session. The client factory is module-level so tests can
 inject a fake transport.
 """
 
@@ -19,19 +19,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+import httpx
 import typer
 
 from colabctl import __version__
 from colabctl.auth.base import ADC_LOGIN_SCOPES, AuthProvider
 from colabctl.auth.diagnostics import COLABORATORY_SCOPE, DRIVE_FILE_SCOPE, scopes_of, token_info
+from colabctl.autostop import format_duration, parse_duration
 from colabctl.backends.base import Backend, JobResult, JobSpec
 from colabctl.backends.factory import BACKEND_NAMES, build_backend, build_router
 from colabctl.backends.router import BackendRouter
-from colabctl.errors import ColabctlError, TooManyAssignmentsError
-from colabctl.models import Accelerator, CcuInfo, ExecutionResult, Output, SessionInfo
-from colabctl.sdk.client import ColabClient, _resolve_accelerator, _resolve_ladder
+from colabctl.errors import ColabctlError, ConfigurationError, UnsupportedOperationError
+from colabctl.models import (
+    Accelerator,
+    CcuInfo,
+    ErrorOutput,
+    ExecutionResult,
+    MachineShape,
+    Output,
+    SessionInfo,
+)
+from colabctl.observability import show_warnings
+from colabctl.scripts import build_prelude, install, parse_env, parse_mapping
+from colabctl.sdk.client import (
+    ColabClient,
+    ColabSession,
+    _resolve_accelerator,
+    _resolve_ladder,
+    default_transport_name,
+)
 from colabctl.spend import spend_report
-from colabctl.transport.native import NativeColabTransport
 
 if TYPE_CHECKING:
     from colabctl.jobs.backend import DetachedColabBackend
@@ -53,16 +70,32 @@ class _State:
     colab_bin: str
 
 
+def _print_version(value: bool) -> None:
+    if value:
+        typer.echo(f"colabctl {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
 def _root(
     ctx: typer.Context,
-    transport: str = typer.Option(
-        "cli", "--transport", "-t", help="Transport: cli | native | browser"
+    transport: str | None = typer.Option(
+        None,
+        "--transport",
+        "-t",
+        help="How to reach Colab: auto (default) | api | cli | native | browser. "
+        "Also settable with COLABCTL_TRANSPORT.",
     ),
     auth: str = typer.Option("adc", "--auth", help="Auth strategy for the CLI transport"),
     colab_bin: str = typer.Option("colab", "--colab-bin", help="Path to the `colab` executable"),
+    show_version: bool = typer.Option(
+        False, "--version", callback=_print_version, is_eager=True, help="Show the version and exit"
+    ),
 ) -> None:
-    ctx.obj = _State(transport=transport, auth=auth, colab_bin=colab_bin)
+    ctx.obj = _State(
+        transport=(transport or default_transport_name()).lower(), auth=auth, colab_bin=colab_bin
+    )
+    show_warnings()
     _maybe_skill_hint()
 
 
@@ -100,30 +133,64 @@ def _make_client(state: _State) -> ColabClient:
     )
 
 
+def _fail(message: str, hint: str | None = None) -> typer.Exit:
+    typer.secho(f"error: {message}", fg=typer.colors.RED, err=True)
+    if hint:
+        typer.secho(hint, fg=typer.colors.YELLOW, err=True)
+    return typer.Exit(1)
+
+
 def _run(coro: Coroutine[Any, Any, _T]) -> _T:
     try:
         return asyncio.run(coro)
-    except TooManyAssignmentsError as exc:
-        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
-        typer.secho(
-            "Reclaim orphaned runtimes with:  colabctl -t native gc --release-orphans",
-            fg=typer.colors.YELLOW,
-            err=True,
-        )
-        raise typer.Exit(1) from exc
     except ColabctlError as exc:
-        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(1) from exc
+        raise _fail(str(exc), exc.remediation) from exc
+    except httpx.TransportError as exc:
+        raise _fail(
+            f"could not reach the server ({type(exc).__name__}).", "Check the network and retry."
+        ) from exc
+    except KeyboardInterrupt:
+        typer.secho("interrupted", fg=typer.colors.YELLOW, err=True)
+        raise typer.Exit(130) from None
+
+
+def _say(message: str) -> None:
+    """A progress note: on stderr, so piped output stays clean."""
+    typer.secho(f"[colabctl] {message}", fg=typer.colors.BRIGHT_BLACK, err=True)
 
 
 def _fmt_session(info: SessionInfo) -> str:
+    memory = " (high memory)" if info.machine_shape is MachineShape.HIGH_RAM else ""
     line = (
-        f"[{info.name}] {info.endpoint} | Hardware: {info.hardware_label} "
+        f"[{info.name}] {info.endpoint} | Hardware: {info.hardware_label}{memory} "
         f"| Variant: {info.variant.value}"
     )
     if info.status.value != "UNKNOWN":
         line += f" | Status: {info.status.value}"
     return line
+
+
+def _echo_json(data: Any) -> None:
+    typer.echo(json.dumps(data, indent=2, default=str))
+
+
+# Options shared by every command that allocates a runtime.
+_GPU_HELP = "Accelerator, 'cpu', or a fallback ladder like 'A100,L4,T4'"
+_WAIT = typer.Option(
+    None, "--wait", help="If nothing asked for is free, keep trying this long (e.g. 30m, 2h)"
+)
+_HIGH_MEM = typer.Option(False, "--high-mem", help="High-memory machine (CPU, T4 and A100 only)")
+_AUTOSTOP = typer.Option(
+    None, "--autostop", help="Release the runtime once idle this long, even if this machine is off"
+)
+_MAX_LIFETIME = typer.Option(
+    None, "--max-lifetime", help="Release the runtime after this long, busy or not (e.g. 6h)"
+)
+_JSON = typer.Option(False, "--json", help="Print machine-readable JSON")
+
+
+def _seconds(text: str | None) -> int | None:
+    return parse_duration(text) if text is not None else None
 
 
 def _emit(result_text: str, stderr_text: str) -> None:
@@ -142,24 +209,41 @@ class _StreamPrinter:
 
     def __init__(self) -> None:
         self.printed = False
+        self.ended_line = True
 
     def __call__(self, output: Output) -> None:
+        if isinstance(output, ErrorOutput):
+            return  # reported once, at the end
         text = getattr(output, "text", None)
+        if text is None:  # a displayed value: show its plain form, as a console would
+            plain = getattr(output, "data", {}).get("text/plain")
+            plain = "".join(plain) if isinstance(plain, list) else plain
+            text = f"{plain}\n" if plain else None
         if not text:
             return
         self.printed = True
+        self.ended_line = text.endswith("\n")
         typer.echo(text, nl=False, err=getattr(output, "name", "") == "stderr")
+
+
+def _print_error(error: ErrorOutput) -> None:
+    """The Python traceback as Python prints it (colours only on a terminal)."""
+    text = "\n".join(error.traceback) or f"{error.ename}: {error.evalue}"
+    typer.echo(text, err=True)
 
 
 def _finish_run(result: ExecutionResult, printer: _StreamPrinter) -> None:
     """Finish a `run`/`exec`: if output streamed live, just cap it (and surface a concise
     error on failure); otherwise emit the buffered result once (non-streaming transports)."""
     if printer.printed:
-        typer.echo("")  # newline to terminate the streamed output
-        if not result.ok and result.error:
-            typer.secho(f"error: {result.error}", fg=typer.colors.RED, err=True)
+        if not printer.ended_line:
+            typer.echo("")
     else:
         _emit(result.text, result.stderr)
+    if not result.ok and result.error:
+        _print_error(result.error)
+    if result.output_gap:
+        _say("the connection dropped and was restored; some output may be missing above")
     if not result.ok:
         raise typer.Exit(1)
 
@@ -314,16 +398,24 @@ def audit(
 
 
 @app.command()
-def doctor() -> None:
-    """Preflight health checks — auth, the colab binary, backends, state, the agent skill."""
-    from colabctl.doctor import overall_status, run_checks
+def doctor(
+    offline: bool = typer.Option(False, "--offline", help="Skip the checks that contact Google"),
+    json_: bool = _JSON,
+) -> None:
+    """Find out why something will not run: login, API access, GPUs, balance, tools, state."""
+    from colabctl.doctor import overall_status, run_checks, run_live_checks
 
-    colors = {"ok": typer.colors.GREEN, "warn": typer.colors.YELLOW, "fail": typer.colors.RED}
     checks = run_checks()
-    for c in checks:
-        typer.secho(f"  [{c.status:^4}] {c.name:<13} {c.detail}", fg=colors.get(c.status))
+    if not offline:
+        checks = _run(run_live_checks()) + checks
     worst = overall_status(checks)
-    typer.secho(f"doctor: {worst}", fg=colors.get(worst))
+    if json_:
+        _echo_json({"status": worst, "checks": [c.to_dict() for c in checks]})
+    else:
+        colors = {"ok": typer.colors.GREEN, "warn": typer.colors.YELLOW, "fail": typer.colors.RED}
+        for c in checks:
+            typer.secho(f"  [{c.status:^4}] {c.name:<13} {c.detail}", fg=colors.get(c.status))
+        typer.secho(f"doctor: {worst}", fg=colors.get(worst))
     if worst == "fail":
         raise typer.Exit(1)
 
@@ -473,22 +565,53 @@ def auth_status() -> None:
         has_drive = DRIVE_FILE_SCOPE in scopes
         quota = provider.quota_project_id
         typer.echo(f"account:       {info.get('email', '(unknown)')}")
-        typer.echo(f"colaboratory:  {'yes' if has_colab else 'NO  (native transport will fail)'}")
+        typer.echo(f"colaboratory:  {'yes' if has_colab else 'NO  (Colab will refuse this login)'}")
         typer.echo(f"drive.file:    {'yes' if has_drive else 'NO  (Drive checkpoints will fail)'}")
-        typer.echo(f"quota project: {quota or 'NOT SET  (Drive API calls will 403)'}")
+        typer.echo(f"quota project: {quota or 'NOT SET  (the Colab and Drive APIs will refuse)'}")
         if not (has_colab and has_drive):
             typer.echo("→ fix scopes:  colabctl auth login")
         if quota is None:
+            typer.echo("→ fix quota:   gcloud auth application-default set-quota-project PROJECT")
             typer.echo(
-                "→ fix quota:   gcloud auth application-default "
-                "set-quota-project <PROJECT-with-Drive-API-enabled>"
+                "               PROJECT must be one this account can use, with the Colab API "
+                "(colaboratory.googleapis.com) and, for checkpoints, the Drive API enabled. If "
+                "gcloud reports a permission error on a different project, run "
+                "`gcloud config unset billing/quota_project` first."
             )
 
     _run(_go())
 
 
 @app.command()
-def quota(ctx: typer.Context) -> None:
+def gpus(ctx: typer.Context, json_: bool = _JSON) -> None:
+    """Show the accelerators Colab offers and which of them this account may use."""
+    state: _State = ctx.obj
+
+    async def _go() -> None:
+        async with _make_client(state) as client:
+            transport: Any = client.transport
+            if not hasattr(transport, "runtime_specs"):
+                raise UnsupportedOperationError("`gpus` needs the official API (`-t api`).")
+            tier, specs = await asyncio.gather(transport.subscription(), transport.runtime_specs())
+        if json_:
+            _echo_json({"tier": tier, "accelerators": [s.model_dump(mode="json") for s in specs]})
+            return
+        rows: dict[Accelerator, dict[MachineShape, bool]] = {}
+        for spec in specs:
+            rows.setdefault(spec.accelerator, {})[spec.machine_shape] = spec.eligible
+        typer.echo(f"Colab plan: {tier.replace('_', ' ').title().replace(' Plus', '+')}")
+        order = {a: i for i, a in enumerate(Accelerator)}
+        for acc, shapes in sorted(rows.items(), key=lambda kv: order[kv[0]]):
+            allowed = any(shapes.values())
+            memory = "  (--high-mem available)" if shapes.get(MachineShape.HIGH_RAM) else ""
+            typer.echo(f"  {acc.label:<5} {'yes' if allowed else 'not on this plan'}{memory}")
+        typer.echo("'yes' means allowed, not necessarily free at this moment.")
+
+    _run(_go())
+
+
+@app.command()
+def quota(ctx: typer.Context, json_: bool = _JSON) -> None:
     """Show Colab compute-unit balance, burn rate, runway, and entitled accelerators."""
     state: _State = ctx.obj
 
@@ -497,8 +620,12 @@ def quota(ctx: typer.Context) -> None:
             info = await client.quota()
             if info is None:
                 typer.echo(
-                    "Compute-unit info is only available on the native transport (-t native)."
+                    f"The {client.transport.name!r} transport cannot read compute units; "
+                    "`-t api` can."
                 )
+                return
+            if json_:
+                _echo_json(info)
                 return
             ccu = CcuInfo.from_raw(info)
             lines: list[str] = []
@@ -521,19 +648,20 @@ def quota(ctx: typer.Context) -> None:
                 for line in lines:
                     typer.echo(line)
             else:  # unknown shape — fall back to raw passthrough
-                import json
-
-                typer.echo(json.dumps(info, indent=2, default=str))
+                _echo_json(info)
 
     _run(_go())
 
 
 async def _spend_guard(client: ColabClient, gpu: str, yes: bool) -> None:
-    """Refuse a native allocation that would likely fail on spend, unless ``yes``.
+    """Refuse an allocation that would likely fail on spend, unless ``yes``.
 
-    No-op on non-native transports (no ``ccu-info``) or when the info is unavailable.
+    No-op where the balance cannot be read: a guard must not be what stops a run.
     """
-    ccu = CcuInfo.from_raw(await client.quota())
+    try:
+        ccu = CcuInfo.from_raw(await client.quota())
+    except ColabctlError:
+        return
     if ccu is None:
         return
     ladder = _resolve_ladder(gpu, None, default=Accelerator.T4)
@@ -551,26 +679,92 @@ async def _spend_guard(client: ColabClient, gpu: str, yes: bool) -> None:
 def run(
     ctx: typer.Context,
     file: Path = typer.Argument(..., exists=True, dir_okay=False, help="Local .py file to run"),
-    gpu: str = typer.Option(
-        "T4", "--gpu", help="Accelerator, or a fallback ladder like 'A100,L4,T4'"
-    ),
+    args: list[str] = typer.Argument(None, help="Arguments for the script, after `--`"),
+    gpu: str = typer.Option("T4", "--gpu", help=_GPU_HELP),
     keep: bool = typer.Option(False, "--keep", help="Leave the runtime running afterwards"),
+    name: str | None = typer.Option(None, "--name", "-s", help="Session name"),
+    req: list[str] = typer.Option([], "--req", "-r", help="pip requirement (repeatable)"),
+    env: list[str] = typer.Option(
+        [], "--env", "-e", help="KEY=VALUE, or KEY to pass this machine's value (repeatable)"
+    ),
+    upload: list[str] = typer.Option(
+        [], "--upload", help="File or folder to send first, as LOCAL[:REMOTE] (repeatable)"
+    ),
+    download: list[str] = typer.Option(
+        [], "--download", help="File or folder to fetch at the end, as REMOTE[:LOCAL] (repeatable)"
+    ),
     timeout: float | None = typer.Option(None, "--timeout", help="Execution timeout (seconds)"),
+    wait: str | None = _WAIT,
+    high_mem: bool = _HIGH_MEM,
+    autostop: str | None = _AUTOSTOP,
+    max_lifetime: str | None = _MAX_LIFETIME,
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the spend guard (allocate anyway)"),
 ) -> None:
-    """Allocate a runtime, run a local file on it, then release it (unless --keep)."""
+    """Allocate a runtime, run a local file on it, then release it (unless --keep).
+
+    Put the script's own arguments after `--`:
+    `colabctl run train.py --gpu L4 -- --epochs 3`.
+    """
     state: _State = ctx.obj
 
     async def _go() -> None:
+        environ = parse_env(env)
+        uploads = [parse_mapping(item, option="--upload") for item in upload]
+        downloads = [parse_mapping(item, option="--download") for item in download]
+        for local, _ in uploads:
+            if not Path(local).exists():
+                raise ConfigurationError(f"--upload: {local} does not exist.")
         async with _make_client(state) as client:
             await _spend_guard(client, gpu, yes)
-            session = await client.allocate(gpu=gpu, keep=keep)
+            session = await client.allocate(
+                gpu=gpu,
+                name=name,
+                keep=keep,
+                wait=_seconds(wait),
+                high_mem=high_mem,
+                idle_timeout=_seconds(autostop),
+                max_lifetime=_seconds(max_lifetime),
+                on_progress=_say,
+            )
             async with session:
+                for local, remote in uploads:
+                    _say(f"uploading {local}")
+                    await session.upload(local, remote)
+                if req:
+                    _say(f"installing {', '.join(req)}")
+                    await install(session, req)
+                prelude = build_prelude(script=file.name, args=args, env=environ)
+                await session.run(prelude)
                 printer = _StreamPrinter()
-                result = await session.run_file(file, timeout=timeout, on_output=printer)
+                result: ExecutionResult | None = None
+                try:
+                    result = await session.run_file(file, timeout=timeout, on_output=printer)
+                finally:
+                    # Also after an error or a timeout: the runtime, with everything on it, is
+                    # about to go. An error here must not hide the first one.
+                    interrupted = isinstance(sys.exc_info()[1], asyncio.CancelledError)
+                    for remote, local in [] if interrupted else downloads:
+                        _say(f"downloading {remote}")
+                        try:
+                            await _download_any(session, remote, Path(local))
+                        except ColabctlError as exc:
+                            if result is not None and result.ok:
+                                raise
+                            _say(f"could not download {remote}: {exc}")
+                if keep:
+                    _say(
+                        f"left running as {session.name}; release it: colabctl stop {session.name}"
+                    )
                 _finish_run(result, printer)
 
     _run(_go())
+
+
+async def _download_any(session: ColabSession, remote: str, local: Path) -> None:
+    """Fetch ``remote`` whether it is a file or a folder."""
+    path = remote if remote.startswith("/") else f"/content/{remote}"
+    kind = await session.run(f"print(__import__('os').path.isdir({path!r}))\n", timeout=60)
+    await session.download(path, local, recursive="True" in kind.text)
 
 
 @app.command(name="exec")
@@ -578,16 +772,36 @@ def exec_(
     ctx: typer.Context,
     session: str = typer.Option(..., "--session", "-s", help="Existing session name"),
     code: str | None = typer.Option(None, "--code", "-c", help="Code to run (else read stdin)"),
-    timeout: float | None = typer.Option(None, "--timeout"),
+    file: Path | None = typer.Option(
+        None, "--file", "-f", exists=True, dir_okay=False, help="Local .py file to run"
+    ),
+    env: list[str] = typer.Option(
+        [], "--env", "-e", help="KEY=VALUE, or KEY to pass this machine's value (repeatable)"
+    ),
+    timeout: float | None = typer.Option(
+        None, "--timeout", help="Interrupt the code after this many seconds"
+    ),
 ) -> None:
-    """Run code on an existing session (from --code or stdin)."""
+    """Run code on an existing session (from --code, --file or stdin).
+
+    Variables persist between calls, as in a notebook.
+    """
     state: _State = ctx.obj
-    source = code if code is not None else sys.stdin.read()
+    if code is not None and file is not None:
+        raise typer.BadParameter("give --code or --file, not both")
+    if file is not None:
+        source = file.read_text()
+    else:
+        source = code if code is not None else sys.stdin.read()
 
     async def _go() -> None:
+        environ = parse_env(env)
         async with _make_client(state) as client:
+            target = client.attach(session)
+            if environ:
+                await target.run(build_prelude(env=environ))
             printer = _StreamPrinter()
-            result = await client.attach(session).run(source, timeout=timeout, on_output=printer)
+            result = await target.run(source, timeout=timeout, on_output=printer)
             _finish_run(result, printer)
 
     _run(_go())
@@ -596,65 +810,131 @@ def exec_(
 @app.command()
 def new(
     ctx: typer.Context,
-    gpu: str = typer.Option("T4", "--gpu", help="Accelerator, or a ladder like 'A100,L4,T4'"),
+    gpu: str = typer.Option("T4", "--gpu", help=_GPU_HELP),
     name: str | None = typer.Option(None, "--name", "-s", help="Session name"),
+    wait: str | None = _WAIT,
+    high_mem: bool = _HIGH_MEM,
+    autostop: str | None = _AUTOSTOP,
+    max_lifetime: str | None = _MAX_LIFETIME,
+    runtime_version: str | None = typer.Option(
+        None, "--runtime-version", help="Pin the Colab image, e.g. 2026.07"
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the spend guard (allocate anyway)"),
+    json_: bool = _JSON,
 ) -> None:
-    """Allocate a runtime and leave it running (attach later with `exec -s`)."""
+    """Allocate a runtime and leave it running (use it with `exec -s NAME`)."""
     state: _State = ctx.obj
 
     async def _go() -> None:
         async with _make_client(state) as client:
             await _spend_guard(client, gpu, yes)
-            session = await client.allocate(gpu=gpu, name=name, keep=True)
-            info = await session.status() or session.info
-            if info is not None:
-                typer.echo(_fmt_session(info))
+            session = await client.allocate(
+                gpu=gpu,
+                name=name,
+                keep=True,
+                wait=_seconds(wait),
+                high_mem=high_mem,
+                idle_timeout=_seconds(autostop),
+                max_lifetime=_seconds(max_lifetime),
+                runtime_version=runtime_version,
+                on_progress=_say,
+            )
+            info = session.info
+            if json_:
+                _echo_json(info.summary() if info else {"name": session.name})
             else:
-                typer.echo(f"[{session.name}] READY")
+                typer.echo(_fmt_session(info) if info else f"[{session.name}] READY")
 
     _run(_go())
 
 
 @app.command()
-def sessions(ctx: typer.Context) -> None:
-    """List active sessions."""
+def autostop(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Session name"),
+    idle: str | None = typer.Option(None, "--idle", help="Release once idle this long (e.g. 30m)"),
+    max_lifetime: str | None = _MAX_LIFETIME,
+    off: bool = typer.Option(False, "--off", help="Cancel automatic shutdown"),
+) -> None:
+    """Have a running session release itself when idle or too old.
+
+    The timer runs on the runtime, so it works even if this machine is asleep or offline.
+    """
+    state: _State = ctx.obj
+    limits = [_seconds(idle), _seconds(max_lifetime)] if not off else [None, None]
+    if off == bool(idle or max_lifetime):
+        raise typer.BadParameter("give --idle and/or --max-lifetime, or --off")
+
+    async def _go() -> None:
+        async with _make_client(state) as client:
+            await client.attach(name).autostop(idle=limits[0], max_lifetime=limits[1])
+        if off:
+            typer.echo(f"{name} will no longer shut down by itself.")
+            return
+        when = [f"once idle for {format_duration(limits[0])}"] if limits[0] else []
+        when += [f"{format_duration(limits[1])} from now at the latest"] if limits[1] else []
+        typer.echo(f"{name} will release itself {' or '.join(when)}.")
+
+    _run(_go())
+
+
+@app.command()
+def sessions(ctx: typer.Context, json_: bool = _JSON) -> None:
+    """List every runtime on the account, whatever created it."""
     state: _State = ctx.obj
 
     async def _go() -> None:
         async with _make_client(state) as client:
             items = await client.list_sessions()
-            if not items:
-                typer.echo("No active sessions.")
-                return
-            for info in items:
-                typer.echo(_fmt_session(info))
+        if json_:
+            _echo_json([info.summary() for info in items])
+            return
+        if not items:
+            typer.echo("No active sessions.")
+        for info in items:
+            typer.echo(_fmt_session(info))
 
     _run(_go())
 
 
 @app.command()
-def status(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
-    """Show one session's status."""
+def status(
+    ctx: typer.Context, name: str = typer.Argument(..., help="Session name"), json_: bool = _JSON
+) -> None:
+    """Show one session's status (exits with 1 if it is not running)."""
     state: _State = ctx.obj
 
     async def _go() -> None:
         async with _make_client(state) as client:
             info = await client.attach(name).status()
+        if json_:
+            _echo_json(info.summary() if info is not None else None)
+        else:
             typer.echo(_fmt_session(info) if info is not None else f"Session {name!r} not found.")
+        if info is None:
+            raise typer.Exit(1)
 
     _run(_go())
 
 
 @app.command()
-def stop(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
-    """Stop a session and release its runtime."""
+def stop(ctx: typer.Context, names: list[str] = typer.Argument(..., help="Session names")) -> None:
+    """Stop sessions and release their runtimes."""
     state: _State = ctx.obj
 
     async def _go() -> None:
+        failed = False
         async with _make_client(state) as client:
-            await client.attach(name).stop()
-            typer.echo(f"Stopped {name}.")
+            for name in names:
+                try:
+                    await client.attach(name).stop()
+                except ColabctlError as exc:  # one failure must not leave the rest running
+                    failed = True
+                    typer.secho(f"error: {name}: {exc}", fg=typer.colors.RED, err=True)
+                else:
+                    typer.echo(f"Stopped {name}.")
+        if failed:
+            raise typer.Exit(1)
 
     _run(_go())
 
@@ -662,16 +942,22 @@ def stop(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 @app.command()
 def upload(
     ctx: typer.Context,
-    session: str = typer.Argument(...),
-    local: Path = typer.Argument(..., exists=True, dir_okay=False),
-    remote: str = typer.Argument(...),
+    session: str = typer.Argument(..., help="Session name"),
+    local: Path = typer.Argument(..., exists=True, help="Local file or folder"),
+    remote: str = typer.Argument(..., help="Destination; relative paths are under /content"),
+    exclude: list[str] = typer.Option(
+        [], "--exclude", help="Glob pattern to leave out of a folder (repeatable)"
+    ),
 ) -> None:
-    """Upload a local file to a session's runtime."""
+    """Upload a file or folder to a session's runtime.
+
+    Folders leave out .git, virtual environments, node_modules and caches.
+    """
     state: _State = ctx.obj
 
     async def _go() -> None:
         async with _make_client(state) as client:
-            await client.attach(session).upload(local, remote)
+            await client.attach(session).upload(local, remote, exclude=tuple(exclude))
             typer.echo(f"Uploaded {local} -> {remote}")
 
     _run(_go())
@@ -680,16 +966,17 @@ def upload(
 @app.command()
 def download(
     ctx: typer.Context,
-    session: str = typer.Argument(...),
-    remote: str = typer.Argument(...),
-    local: Path = typer.Argument(...),
+    session: str = typer.Argument(..., help="Session name"),
+    remote: str = typer.Argument(..., help="File or folder; relative paths are under /content"),
+    local: Path = typer.Argument(..., help="Local destination"),
+    recursive: bool = typer.Option(False, "--recursive", "-r", help="Download a whole folder"),
 ) -> None:
-    """Download a file from a session's runtime."""
+    """Download a file, or a folder with -r, from a session's runtime."""
     state: _State = ctx.obj
 
     async def _go() -> None:
         async with _make_client(state) as client:
-            await client.attach(session).download(remote, local)
+            await client.attach(session).download(remote, local, recursive=recursive)
             typer.echo(f"Downloaded {remote} -> {local}")
 
     _run(_go())
@@ -697,7 +984,7 @@ def download(
 
 @app.command()
 def keepalive(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
-    """Send a keep-alive to a session (native transport only)."""
+    """Send a keep-alive to a session (`cli` sessions manage their own)."""
     state: _State = ctx.obj
 
     async def _go() -> None:
@@ -710,7 +997,7 @@ def keepalive(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 
 @app.command()
 def interrupt(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
-    """Interrupt a session's running cell without killing the runtime (native transport)."""
+    """Interrupt whatever a session is running, without losing the runtime (not on `cli`)."""
     state: _State = ctx.obj
 
     async def _go() -> None:
@@ -723,22 +1010,20 @@ def interrupt(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 
 @app.command()
 def attach(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
-    """Reconnect to a session created by another process (native transport).
+    """Check that a session created elsewhere is alive, and renew its credentials.
 
-    Reattaches via the GET-only refresh (fresh proxy token, verifies the runtime is
-    still live) and prints the recovered session.
+    Not a required step: `exec`, `upload` and the rest reconnect by themselves.
     """
     state: _State = ctx.obj
 
     async def _go() -> None:
         async with _make_client(state) as client:
-            transport = client.transport
-            if not isinstance(transport, NativeColabTransport):
-                raise ColabctlError(
-                    "`attach` is only supported on the native transport (-t native)."
+            fn = getattr(client.transport, "attach", None)
+            if fn is None:
+                raise UnsupportedOperationError(
+                    f"The {client.transport.name!r} transport has no `attach`; use `status`."
                 )
-            info = await transport.attach(name)
-            typer.echo(_fmt_session(info))
+            typer.echo(_fmt_session(await fn(name)))
 
     _run(_go())
 
@@ -747,38 +1032,54 @@ def attach(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def gc(
     ctx: typer.Context,
     release_orphans: bool = typer.Option(
-        False, "--release-orphans", help="Unassign live runtimes with no local record"
+        False, "--release-orphans", help="Also stop the unknown runtimes, after confirmation"
     ),
     prune: bool = typer.Option(
         True, "--prune/--no-prune", help="Drop records whose runtime is gone"
     ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Do not ask before stopping runtimes"),
 ) -> None:
-    """Reconcile local state with live runtimes; reclaim orphans and prune dead records.
+    """Drop records of runtimes that are gone, and report runtimes nothing here knows about.
 
-    Native transport only. By default this is non-destructive to runtimes (it prunes
-    stale local records and reports orphans); pass ``--release-orphans`` to unassign
-    server-side runtimes that no process is tracking (the v0.2 leak class).
+    An unknown runtime may be a leak, but it may also be a notebook open in a browser or work
+    started from another machine, so it is only stopped if you ask.
     """
     state: _State = ctx.obj
 
     async def _go() -> None:
         async with _make_client(state) as client:
-            transport = client.transport
-            if not isinstance(transport, NativeColabTransport):
-                raise ColabctlError("`gc` is only supported on the native transport (-t native).")
-            report = await transport.gc(release_orphans=release_orphans, prune_stale=prune)
+            transport: Any = client.transport
+            if not hasattr(transport, "gc"):
+                raise UnsupportedOperationError(
+                    f"The {transport.name!r} transport keeps its own records; nothing to clean."
+                )
+            report = await transport.gc(release_orphans=False, prune_stale=prune)
             rec = report.reconcile
             typer.echo(
-                f"reconcile: {len(rec.live_tracked)} tracked, "
-                f"{len(rec.orphan_endpoints)} orphan(s), {len(rec.stale_sessions)} stale"
+                f"reconcile: {len(rec.live_tracked)} tracked, {len(rec.foreign)} used elsewhere, "
+                f"{len(rec.orphan_endpoints)} unknown, {len(rec.stale_sessions)} stale"
             )
-            for endpoint in rec.orphan_endpoints:
-                released = endpoint in report.released_orphans
-                typer.echo(f"  orphan {endpoint} {'(released)' if released else '(left running)'}")
+            for endpoint, owner in rec.foreign.items():
+                typer.echo(f"  in use  {endpoint} ({owner})")
             for name in report.pruned_records:
                 typer.echo(f"  pruned stale record {name}")
-            if not release_orphans and rec.orphan_endpoints:
-                typer.echo("  re-run with --release-orphans to unassign the orphan(s) above.")
+            for endpoint in rec.orphan_endpoints:
+                typer.echo(f"  unknown {endpoint}")
+            if not rec.orphan_endpoints:
+                return
+            if not release_orphans:
+                typer.echo("  re-run with --release-orphans to stop the unknown one(s).")
+                return
+            if not yes and not typer.confirm(
+                "Stop them? Anything they are running, including a notebook open in a browser, "
+                "will be lost"
+            ):
+                return
+            report = await transport.gc(
+                release_orphans=True, prune_stale=False, only=rec.orphan_endpoints
+            )
+            for endpoint in report.released_orphans:
+                typer.echo(f"  released {endpoint}")
 
     _run(_go())
 
@@ -817,7 +1118,9 @@ def notebook_run(
     ctx: typer.Context,
     file: Path = typer.Argument(..., exists=True, dir_okay=False, help="Local .ipynb to run"),
     param: list[str] = typer.Option([], "--param", "-p", help="KEY=VALUE parameter (repeatable)"),
-    gpu: str = typer.Option("T4", "--gpu", help="Accelerator, or a ladder like 'A100,L4,T4'"),
+    gpu: str = typer.Option("T4", "--gpu", help=_GPU_HELP),
+    wait: str | None = _WAIT,
+    high_mem: bool = _HIGH_MEM,
     detach: bool = typer.Option(False, "--detach", "-d", help="Submit as a durable detached job"),
     out: Path | None = typer.Option(None, "--out", help="Write the executed .ipynb here"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the spend guard"),
@@ -829,13 +1132,21 @@ def notebook_run(
     params = _parse_params(param)
 
     if detach:
-        accel = _resolve_accelerator(gpu, None, default=Accelerator.T4)
+        ladder = _resolve_ladder(gpu, None, default=Accelerator.T4)
         script = notebook_to_script(load_notebook(file), params)
 
         async def _go_detached() -> None:
             backend_obj = _make_detached_backend(state)
             try:
-                info = await backend_obj.submit(JobSpec(code=script, accelerator=accel))
+                info = await backend_obj.submit(
+                    JobSpec(
+                        code=script,
+                        accelerator=ladder[0],
+                        fallback_accelerators=ladder[1:],
+                        wait=_seconds(wait),
+                        high_mem=high_mem,
+                    )
+                )
                 typer.echo(info.id)
                 typer.echo(
                     f"[{info.id}] submitted; follow with `colabctl job logs -f {info.id}`", err=True
@@ -849,7 +1160,9 @@ def notebook_run(
     async def _go() -> None:
         async with _make_client(state) as client:
             await _spend_guard(client, gpu, yes)
-            session = await client.allocate(gpu=gpu)
+            session = await client.allocate(
+                gpu=gpu, wait=_seconds(wait), high_mem=high_mem, on_progress=_say
+            )
             async with session:
                 results = await run_notebook(session, file, parameters=params)
                 for result in results:
@@ -927,10 +1240,10 @@ async def _record_run_spend(
 
 
 def _make_detached_backend(state: _State) -> DetachedColabBackend:
-    """Build the durable detached Colab backend (native-only; patched in tests)."""
+    """Build the durable detached Colab backend (patched in tests)."""
     from colabctl.jobs.backend import DetachedColabBackend
 
-    return DetachedColabBackend.create(auth_mode=state.auth)
+    return DetachedColabBackend.create(auth_mode=state.auth, transport_name=state.transport)
 
 
 @job_app.command(name="run")
@@ -943,7 +1256,14 @@ def job_run(
     backend: str = typer.Option(
         "colab", "--backend", "-b", help=f"One of: {', '.join(BACKEND_NAMES)}"
     ),
-    gpu: str = typer.Option("T4", "--gpu", help="Accelerator (T4/L4/A100/H100, or 'none' for CPU)"),
+    gpu: str = typer.Option("T4", "--gpu", help=_GPU_HELP + " (a ladder is Colab only)"),
+    wait: str | None = _WAIT,
+    high_mem: bool = _HIGH_MEM,
+    autostop: str | None = _AUTOSTOP,
+    max_lifetime: str | None = _MAX_LIFETIME,
+    env: list[str] = typer.Option(
+        [], "--env", "-e", help="KEY=VALUE, or KEY to pass this machine's value (repeatable)"
+    ),
     requirement: list[str] = typer.Option([], "--req", "-r", help="pip requirement (repeatable)"),
     timeout: int | None = typer.Option(None, "--timeout", help="Job timeout (seconds)"),
     detach: bool = typer.Option(
@@ -994,14 +1314,27 @@ def job_run(
     if (file is None) == (code is None):
         typer.secho("error: provide exactly one of FILE or --code", fg=typer.colors.RED, err=True)
         raise typer.Exit(2)
-    if gpu.lower() == "none":
-        accelerator = Accelerator.NONE
-    else:
-        accelerator = _resolve_accelerator(gpu, None, default=Accelerator.T4)
+    try:
+        accelerator, *fallbacks = _resolve_ladder(gpu, None, default=Accelerator.T4)
+        # A detached job's record is a plain file, so values taken from this machine's
+        # environment (tokens, usually) are recorded by name only and looked up when needed.
+        passthrough = [item for item in env if "=" not in item] if detach else []
+        environ = parse_env([item for item in env if item not in passthrough])
+        parse_env(passthrough)  # fail now, not on the runtime
+        waiting, idle, lifetime = _seconds(wait), _seconds(autostop), _seconds(max_lifetime)
+    except ColabctlError as exc:
+        raise _fail(str(exc)) from exc
     spec = JobSpec(
         code=code,
         script_path=str(file) if file is not None else None,
         accelerator=accelerator,
+        fallback_accelerators=fallbacks,
+        wait=waiting,
+        high_mem=high_mem,
+        idle_timeout=idle,
+        max_lifetime=lifetime,
+        env=environ,
+        env_passthrough=passthrough,
         requirements=list(requirement),
         timeout=timeout,
         resumable=resumable,
@@ -1088,7 +1421,7 @@ def job_run(
 
 
 @job_app.command(name="status")
-def job_status(ctx: typer.Context, job_id: str = typer.Argument(...)) -> None:
+def job_status(ctx: typer.Context, job_id: str = typer.Argument(...), json_: bool = _JSON) -> None:
     """Show a detached job's current state (cross-process)."""
     state: _State = ctx.obj
 
@@ -1096,7 +1429,10 @@ def job_status(ctx: typer.Context, job_id: str = typer.Argument(...)) -> None:
         backend_obj = _make_detached_backend(state)
         try:
             info = await backend_obj.status(job_id)
-            typer.echo(f"[{info.id}] {info.state.value} ({info.detail or ''})")
+            if json_:
+                _echo_json(info.model_dump(mode="json"))
+            else:
+                typer.echo(f"[{info.id}] {info.state.value} ({info.detail or ''})")
         finally:
             await backend_obj.aclose()
 
@@ -1140,6 +1476,9 @@ def job_logs(
             if not follow:
                 typer.echo(await backend_obj.logs(job_id), nl=False)
                 return
+            if (await backend_obj.status(job_id)).state.is_terminal:
+                typer.echo(await backend_obj.logs(job_id), nl=False)  # saved locally
+                return
             offset = 0
             while True:
                 text, offset = await backend_obj.log_tail(job_id, offset=offset)
@@ -1176,6 +1515,22 @@ def job_result(ctx: typer.Context, job_id: str = typer.Argument(...)) -> None:
     _run(_go())
 
 
+@job_app.command(name="resume")
+def job_resume(ctx: typer.Context, job_id: str = typer.Argument(...)) -> None:
+    """Run a job that has ended again, on a new runtime. It starts from its own checkpoint."""
+    state: _State = ctx.obj
+
+    async def _go() -> None:
+        backend = _make_detached_backend(state)
+        try:
+            info = await backend.resume(job_id)
+        finally:
+            await backend.aclose()
+        typer.echo(f"[{info.id}] {info.state.value} ({info.detail})")
+
+    _run(_go())
+
+
 @job_app.command(name="cancel")
 def job_cancel(ctx: typer.Context, job_id: str = typer.Argument(...)) -> None:
     """Cancel a running detached job (signals its process group)."""
@@ -1193,7 +1548,7 @@ def job_cancel(ctx: typer.Context, job_id: str = typer.Argument(...)) -> None:
 
 
 @job_app.command(name="list")
-def job_list(ctx: typer.Context) -> None:
+def job_list(ctx: typer.Context, json_: bool = _JSON) -> None:
     """List detached jobs recorded in the local state store."""
     state: _State = ctx.obj
 
@@ -1201,6 +1556,9 @@ def job_list(ctx: typer.Context) -> None:
         backend_obj = _make_detached_backend(state)
         try:
             jobs = await backend_obj.list_jobs()
+            if json_:
+                _echo_json([info.model_dump(mode="json") for info in jobs])
+                return
             if not jobs:
                 typer.echo("No detached jobs.")
                 return

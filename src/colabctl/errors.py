@@ -55,6 +55,12 @@ class ConfigurationError(ColabctlError):
     category = "config"
 
 
+class UnsupportedOperationError(ConfigurationError, NotImplementedError):
+    """The transport behind this session cannot do what was asked."""
+
+    code = "UNSUPPORTED"
+
+
 class SecretStoreError(ColabctlError):
     """The secret store could not read/write a credential."""
 
@@ -88,6 +94,20 @@ class ScopeError(AuthError):
 
     code = "SCOPE"
     remediation = "Re-auth including the Colab scope: `colabctl auth login`."
+
+
+class ApiAccessError(AuthError):
+    """The credential is valid but may not call the official Colab API.
+
+    Usually a missing ADC quota project, or a project where the API is not enabled. Other
+    transports can still work with the same login.
+    """
+
+    code = "API_ACCESS"
+    remediation = (
+        "Set a quota project with `gcloud auth application-default set-quota-project PROJECT` "
+        "and enable colaboratory.googleapis.com on it, or use `-t cli`."
+    )
 
 
 # --- transport --------------------------------------------------------------
@@ -157,7 +177,36 @@ class TooManyAssignmentsError(AllocationError):
     """Backend returned HTTP 412 — the account already has too many assignments."""
 
     code = "TOO_MANY_ASSIGNMENTS"
-    remediation = "Reclaim orphaned runtimes: `colabctl -t native gc --release-orphans`."
+    remediation = (
+        "See what is running with `colabctl sessions`, then release one you no longer need with "
+        "`colabctl stop NAME`."
+    )
+
+
+class CapacityUnavailableError(AllocationError):
+    """The account may use this hardware, but the provider will not hand one out right now.
+
+    Colab does not say whether none is free or the account has started too many in a short
+    time, so messages must not claim to know. Unlike :class:`AcceleratorUnavailableError` (an
+    entitlement problem that will not fix itself) this is temporary, so an accelerator ladder
+    falls through to the next choice and ``wait`` keeps trying.
+    """
+
+    code = "CAPACITY_UNAVAILABLE"
+    remediation = (
+        "Keep trying with `--wait 30m`, or accept alternatives with a ladder such as "
+        "`--gpu A100,L4,T4`. After starting many runtimes in a short time, give it a while."
+    )
+
+    def __init__(self, message: str, *, accelerator: str | None = None) -> None:
+        super().__init__(message)
+        self.accelerator = accelerator
+
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        if self.accelerator is not None:
+            data["accelerator"] = self.accelerator
+        return data
 
 
 class QuotaExceededError(AllocationError):
@@ -195,6 +244,13 @@ class RuntimeUnavailableError(TransportError):
     remediation = "Resubmit; a `--resumable` detached job auto-resumes from its checkpoint."
 
 
+class SessionNotFoundError(RuntimeUnavailableError):
+    """No session goes by that name."""
+
+    code = "SESSION_NOT_FOUND"
+    remediation = "See what is running with `colabctl sessions`."
+
+
 class KeepAliveError(TransportError):
     """Keep-alive failed, such as an ADC service-usage rejection."""
 
@@ -207,6 +263,37 @@ class KernelError(ColabctlError):
 
     code = "KERNEL"
     category = "execution"
+
+
+class KernelDiedError(KernelError):
+    """The kernel process died or restarted while code was running (often out of memory)."""
+
+    code = "KERNEL_DIED"
+    remediation = (
+        "The runtime is still allocated but its variables are gone. Lower memory use, or "
+        "allocate a larger machine with `--high-mem`."
+    )
+
+    def __init__(self, message: str, *, partial_output: str = "") -> None:
+        super().__init__(message)
+        self.partial_output = partial_output
+
+
+class ConnectionLostError(KernelError):
+    """The connection to the kernel dropped mid-run and could not be restored.
+
+    The code may still be running on the runtime, so this is never retried automatically.
+    """
+
+    code = "CONNECTION_LOST"
+    remediation = (
+        "The code may still be running. Check with `colabctl status NAME` before running it "
+        "again; for long work use `colabctl job run --detach`."
+    )
+
+    def __init__(self, message: str, *, partial_output: str = "") -> None:
+        super().__init__(message)
+        self.partial_output = partial_output
 
 
 class ExecutionError(ColabctlError):
@@ -241,10 +328,17 @@ class ExecutionError(ColabctlError):
 
 
 class ExecutionTimeoutError(ExecutionError):
-    """Execution exceeded the caller's timeout budget."""
+    """Execution exceeded the caller's timeout budget.
+
+    ``partial_output`` holds whatever the code printed before it was stopped.
+    """
 
     code = "EXECUTION_TIMEOUT"
     remediation = "Increase `--timeout`, or submit it as a durable `--detach --resumable` job."
+
+    def __init__(self, message: str, *, partial_output: str = "") -> None:
+        super().__init__(message)
+        self.partial_output = partial_output
 
 
 # --- file transfer ----------------------------------------------------------

@@ -24,7 +24,7 @@ result = await backend.run(
 
 | Backend | GPUs | Streaming logs | Captured stdout | Auth | Public evidence |
 |---|---|---:|---:|---|---|
-| Colab | T4, L4, G4, A100, H100 | Custom transport | Yes | Google ADC | Official and custom transports checked live |
+| Colab | T4, L4, G4, A100, H100 | Yes | Yes | Google ADC | Official API and custom transport checked live |
 | Modal | T4, L4, A100, H100 | Yes | Yes | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | CPU and T4 checked live |
 | Vertex AI | T4, L4, A100, H100 | No | Cloud Logging | Google ADC and GCP project | Hermetic tests |
 | Hugging Face Jobs | T4, L4, A100, H100 | Yes | Yes | `HF_TOKEN` | Hermetic tests |
@@ -57,8 +57,8 @@ attempt after an ambiguous provider response.
 
 ## Costs and provider caveats
 
-- Colab consumes the user's subscription or compute units. Capacity and limits can change. The
-  custom transport is opt-in through `COLABCTL_ENABLE_NATIVE=1`.
+- Colab consumes the user's subscription or compute units. Capacity and limits can change;
+  `colabctl gpus` lists what the plan allows.
 - Modal bills by resource usage. colabctl applies the configured timeout ceiling to the sandbox.
 - Vertex AI keeps stdout in Cloud Logging and writes artifacts to the configured GCS location.
 - Hugging Face Jobs returns a durable provider job ID that a later process can inspect.

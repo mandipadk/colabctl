@@ -6,6 +6,70 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+Colab access through Google's official API, automatic release of idle runtimes, and sessions that
+last beyond an hour.
+
+### Added
+
+- **Official Colab API.** The new `api` transport creates runtimes through Google's public API.
+  The new default, `auto`, uses it and falls back to the `colab` tool when the account has no
+  quota project. `COLABCTL_TRANSPORT` and `-t` override it.
+- **Getting a GPU.** Accelerator ladders move on when a machine is not available, and `--wait 30m`
+  keeps trying. `--high-mem` asks for more memory, `new --runtime-version` pins the Colab image,
+  and `colabctl gpus` lists what the plan allows.
+- **Automatic release.** `--autostop`, `--max-lifetime`, and `colabctl autostop` make a runtime
+  release itself, even when the local machine is offline.
+- **Live `doctor`.** It checks the login, API access, GPUs, sessions, and compute units, and gives
+  the fix for each problem. `--offline` keeps it local.
+- **`run` brings its environment:** script arguments after `--`, `--req`, `--env`, `--upload`,
+  `--download`, and `--name`. `exec` gains `--file` and `--env`.
+- **Folder transfer** in `upload` and `download -r`.
+- `job resume` runs a job that has ended again on a new runtime.
+- `--json` for `new`, `sessions`, `status`, `gpus`, `quota`, and `doctor`; `colabctl --version`.
+- MCP: `check_account` and `set_autostop`; ladders, waiting, and automatic release for
+  `allocate_runtime` and `submit_job`.
+
+### Changed
+
+- The default transport is `auto` instead of `cli`. Existing `cli` sessions keep working.
+- Detached jobs no longer need the `native` transport.
+- `status` exits with 1 when the session is not running.
+- `gc --release-orphans` asks before stopping unknown runtimes, and never touches runtimes of the
+  `colab` tool or another transport.
+- The `colab` tool installed with colabctl is preferred over another one on `PATH`, and 0.8 or
+  newer is required.
+- The `cli`, `sdk`, and `mcp` extras include the `native` dependencies.
+- A runtime that is to be released at the end of a program also releases itself after an idle hour,
+  in case the program never gets there.
+- `--auth` with anything but `adc` uses the `cli` transport, the only one with other logins.
+- Relative remote paths are under `/content`, and new kernels start there, as in a notebook.
+
+### Fixed
+
+- Several processes can share one session. Each used to get its own kernel, so variables were
+  missing and `interrupt` stopped the wrong one.
+- `--timeout` interrupts the code instead of leaving it running, and the output so far is kept.
+- A dropped connection no longer hangs a call or loses its result.
+- Sessions keep working past the first hour, when the runtime's access token expires: also after
+  the computer slept, and during a transfer that takes longer.
+- A dead kernel is reported, and the next call starts a new one.
+- Long output is streamed by the `cli` transport, which also stopped after five minutes.
+- Refused allocations say why: none available, not on the plan, or too many running. A server
+  error during allocation can no longer leave an unknown runtime behind.
+- Interrupting an allocation releases the runtime being created.
+- Finished jobs are never run again, and two processes never restart the same job. If a runtime
+  released itself before anyone looked, the job is reported as `LOST`. Results and logs are saved
+  locally and stay readable after the runtime is gone. A job that fails to start releases its
+  runtime.
+- `run --download` also fetches files after a timeout or a crash.
+- Warnings, such as moving on to another accelerator, are shown instead of being dropped.
+- File names with spaces or special characters, and downloads that were cut short.
+- `status` no longer reports a released runtime as idle.
+- Python errors print as a normal traceback.
+- The Agent Skill listed options that do not exist.
+
 ## [0.5.0] - 2026-06-29
 
 Distribution and polish: cross-platform locking, a documentation site, and public project

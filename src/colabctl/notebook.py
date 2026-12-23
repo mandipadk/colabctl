@@ -89,6 +89,9 @@ def _code_cell_indices(nb: dict[str, Any]) -> list[int]:
 
 def _result_to_outputs(result: ExecutionResult, count: int) -> list[dict[str, Any]]:
     outs: list[dict[str, Any]] = []
+    if result.output_gap:
+        note = "[colabctl] the connection dropped here; some output may be missing\n"
+        outs.append({"output_type": "stream", "name": "stderr", "text": note})
     if result.text:
         outs.append({"output_type": "stream", "name": "stdout", "text": result.text})
     if not result.ok and result.error:

@@ -5,9 +5,9 @@ description: >-
   Face/Kaggle/RunPod/Vast via the colabctl CLI and MCP server. Use when the user wants to run
   Python code or notebooks on a remote GPU, allocate or attach a Colab runtime, submit durable
   detached or auto-resuming jobs, check Colab compute-unit quota, compare GPU $/hr cost across
-  backends, track spend, route to the cheapest or a spot backend, or manage remote sessions,
-  secrets, and file transfers. Covers run/exec, job run/status/logs/result, notebook run,
-  attach/sessions, quota, cost/spend/spot-risk, secret, and auth.
+  backends, track spend, route to the cheapest or a spot backend, or manage remote sessions
+  and file transfers. Covers run/exec, job run/status/logs/result, notebook run,
+  sessions, autostop, doctor, quota, cost/spend/spot-risk, and auth.
 allowed-tools: Bash(colabctl:*), Bash(colabctl-mcp:*)
 metadata:
   project: colabctl
@@ -32,11 +32,10 @@ reclaimed, so long training survives Colab's idle/lifetime limits.
 
 ## Command map
 
-- **Interactive runtimes:** `run` (allocate → run a file → release), `exec` (run code on an
-  existing session), `new` (allocate and leave running), `sessions`, `status`, `stop`,
-  `attach` (reconnect from another process, native transport), `upload`, `download`,
-  `keepalive`, `interrupt`, `gc`.
-- **Durable batch jobs (the moat):** `job run [--detach] [--resumable]`, `job status`,
+- **Interactive runtimes:** `run` (allocate → run a file → release), `new` (allocate and leave
+  running), `exec -s NAME` (run code; variables persist), `sessions`, `status`, `stop`,
+  `upload`, `download`, `interrupt`, `autostop`, `gpus`, `gc`.
+- **Durable batch jobs:** `job run [--detach] [--resumable]`, `job status`,
   `job logs [--follow]`, `job result`, `job history`, `job cancel`, `job list`, `job gc`,
   `job rm`, `job backends`.
 - **Notebooks:** `notebook run nb.ipynb --param k=v --gpu T4 [--out executed.ipynb]`
@@ -44,27 +43,49 @@ reclaimed, so long training survives Colab's idle/lifetime limits.
 - **Cost & spend:** `cost --gpu A100 [--spot] [--live]` (per-backend $/hr, cheapest first),
   `spend` (USD ledger), `spot-risk` (interruption-rate reference). Cost flags on `job run`:
   `--cheapest`, `--max-price`, `--budget`, `--spot`, `--allow a,b,c`.
-- **Quota / auth / secrets / self-update:** `quota`, `auth login|status|scopes`, `secret`,
-  `update`, `version`.
+- **When something fails:** `doctor` first. Then `quota`, `auth login|status|scopes`,
+  `update`.
+
+## Getting a GPU
+
+1. **Ask for a ladder, not one GPU:** `--gpu A100,L4,T4` takes the first one available.
+2. **Add `--wait 30m`** when a specific GPU matters.
+3. **Always add `--autostop`** so that a forgotten runtime does not keep using the user's compute
+   units: `30m` for `new`, longer (`2h`) for `job run --detach`, because a job whose runtime
+   released itself before you collected the result ends up `LOST`. Do not `job resume` a `LOST` job
+   before checking whether it finished; that runs it again.
+
+What a refusal means:
+
+| Error code | Meaning | Do |
+|---|---|---|
+| `CAPACITY_UNAVAILABLE` | None available now, or many were started recently | Ladder or `--wait`; do not retry in a loop |
+| `ACCELERATOR_UNAVAILABLE` | The plan does not include it | Choose from `colabctl gpus` |
+| `TOO_MANY_ASSIGNMENTS` | The account runs as many as it may | `colabctl sessions`, ask the user which to stop |
+| `API_ACCESS` | No quota project for the official API | Follow the fix in `colabctl doctor` |
+
+**Never stop a runtime you did not start** (`stop`, `gc --release-orphans`) without asking: it
+may be the user's open notebook or another agent's work.
 
 ## Key concepts (load `references/commands.md` for full detail)
 
-- **Transports** (`-t`): `cli` (default; drives Google's `colab` binary, bundled in
-  `colabctl[cli]`), `native` (direct API, opt-in via `COLABCTL_ENABLE_NATIVE=1`, no external
-  binary), `browser` (logged-in Colab tab). Native/browser need no external binary.
+- **Transports** (`-t`): leave it out. The default uses Google's official Colab API, or Google's
+  `colab` tool if the API is not set up.
 - **Backends** (`--backend` / `--allow`): colab, modal, vertex, hf, kaggle, runpod, vast. The
   router fails over across `--allow` backends on infra errors and (with `--cheapest`/`--spot`)
   routes by cost; spot preemption fails over too.
 - **Durable jobs:** add `--detach --resumable` so a reclaimed runtime auto-resumes from the
   workload's own checkpoint; poll later from any shell with `job status/logs/result`.
+- **Long code:** anything over a few minutes belongs in a detached job, not `exec`.
 - **Cost safety:** `--max-price` (per-job $/hr ceiling) and `--budget` (cumulative USD cap) are
   **fail-closed** — they refuse to launch rather than overspend.
 
 ## When to reach for what
 
-- "Run this on a GPU / in Colab" → `colabctl run file.py --gpu T4` (or MCP `run_code`).
-- "Train for hours without babysitting" → `colabctl job run train.py --backend colab --gpu A100
-  --detach --resumable`, then poll `job status`/`job result`.
+- "Run this on a GPU / in Colab" → `colabctl run file.py --gpu A100,L4,T4` (or MCP `run_file`).
+- "Run it with my data and get the model back" → add `--upload data --download outputs`.
+- "Train for hours without babysitting" → `colabctl job run train.py --gpu A100,L4 --wait 1h
+  --detach --resumable --autostop 2h`, then poll `job status`/`job result`.
 - "Cheapest place to run an A100" → `colabctl cost --gpu A100 --live`; then
   `job run ... --allow colab,modal,runpod,vast --cheapest --budget 5`.
 - "Run a parameterized notebook" → `colabctl notebook run nb.ipynb --param epochs=10 --gpu T4`.

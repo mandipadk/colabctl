@@ -31,23 +31,24 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Custom /tun/m/* transport and kernel execution.
+# Direct Colab transports (official API and /tun/m/*) and kernel execution. The default
+# transport needs these, so the cli, sdk and mcp extras include them.
 native = [
-    "jupyter-kernel-client>=0.9.0",
+    "jupyter-kernel-client>=0.9.0,<1",
     "google-auth>=2.49.1",
     "google-auth-oauthlib>=1.3.0",
 ]
 # Developer CLI surface + the default `cli` transport's driver (Google's official tool, so
 # `colabctl[cli]`/`[all]` works out of the box — no separate google-colab-cli install).
-cli = ["typer>=0.12", "rich>=13.7", "google-colab-cli>=0.6"]
+cli = ["colabctl[native]", "typer>=0.12", "rich>=13.7", "google-colab-cli>=0.8"]
 # SDK extras: ship-a-local-function-to-a-GPU (@remote) marshalling.
-sdk = ["cloudpickle>=3.0"]
+sdk = ["colabctl[native]", "cloudpickle>=3.0"]
 # Browser-bridge transport (colab-mcp model): local WebSocket relay server.
 browser = ["websockets>=12"]
 # OS-keychain + encrypted-file secret storage (headless/CI).
 secrets = ["keyring>=25.0", "cryptography>=42.0"]
 # MCP server for AI agents.
-mcp = ["mcp>=1.2"]
+mcp = ["colabctl[native]", "mcp>=1.2"]
 # Google Drive durable file sync.
 drive = ["google-api-python-client>=2.0", "google-auth>=2.49.1"]
 # Provider SDK integrations.
@@ -97,9 +98,27 @@ packages = ["src/colabctl"]
 artifacts = ["src/colabctl/py.typed"]
 
 [tool.hatch.build.targets.sdist]
-# The wheel is src-only. Keep CI workflows and local-only workspace files out of the PyPI source
-# archive; src/, tests/, docs/, and package metadata still ship.
-exclude = [".github/", ".local/"]
+# The wheel is src-only. Everything in the source archive is named here, so that untracked files in
+# a working copy can never end up in it.
+include = [
+    "/src",
+    "/tests",
+    "/plugins",
+    "/docs/api.md",
+    "/docs/architecture.md",
+    "/docs/backends.md",
+    "/docs/deployment.md",
+    "/docs/examples.md",
+    "/docs/index.md",
+    "/mkdocs.yml",
+    "/uv.lock",
+    "/AGENTS.md",
+    "/CHANGELOG.md",
+    "/CODE_OF_CONDUCT.md",
+    "/CONTRIBUTING.md",
+    "/ROADMAP.md",
+    "/SECURITY.md",
+]
 
 [tool.ruff]
 line-length = 100

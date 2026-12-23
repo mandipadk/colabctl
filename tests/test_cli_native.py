@@ -39,7 +39,7 @@ def test_gc_rejects_non_native(monkeypatch) -> None:
     )
     result = runner.invoke(cli_mod.app, ["gc"])
     assert result.exit_code == 1
-    assert "native transport" in result.output
+    assert "'fake' transport" in result.output
 
 
 def test_attach_rejects_non_native(monkeypatch) -> None:
@@ -48,17 +48,27 @@ def test_attach_rejects_non_native(monkeypatch) -> None:
     )
     result = runner.invoke(cli_mod.app, ["attach", "x"])
     assert result.exit_code == 1
-    assert "native transport" in result.output
+    assert "'fake' transport" in result.output
 
 
 def test_gc_releases_orphan(monkeypatch, tmp_path) -> None:
     client, fake, _ = _native(tmp_path)
     fake.add_orphan("gpu-orphan")
     monkeypatch.setattr(cli_mod, "_make_client", lambda state: client)
-    result = runner.invoke(cli_mod.app, ["gc", "--release-orphans"])
+    result = runner.invoke(cli_mod.app, ["gc", "--release-orphans", "--yes"])
     assert result.exit_code == 0
     assert "gpu-orphan" in result.output
     assert "gpu-orphan" in fake.unassigned
+
+
+def test_gc_asks_before_stopping_unknown_runtimes(monkeypatch, tmp_path) -> None:
+    client, fake, _ = _native(tmp_path)
+    fake.add_orphan("gpu-orphan")
+    monkeypatch.setattr(cli_mod, "_make_client", lambda state: client)
+    result = runner.invoke(cli_mod.app, ["gc", "--release-orphans"], input="n\n")
+    assert result.exit_code == 0
+    assert "will be lost" in result.output
+    assert fake.unassigned == []
 
 
 def test_gc_default_reports_orphan_without_releasing(monkeypatch, tmp_path) -> None:
@@ -145,10 +155,10 @@ def test_quota_command_non_native(monkeypatch) -> None:
     )
     result = runner.invoke(cli_mod.app, ["quota"])
     assert result.exit_code == 0
-    assert "native transport" in result.output
+    assert "'fake' transport" in result.output
 
 
-def test_too_many_assignments_suggests_gc(monkeypatch) -> None:
+def test_too_many_assignments_never_suggests_releasing_unknown_runtimes(monkeypatch) -> None:
     from colabctl.errors import TooManyAssignmentsError
 
     class _Boom(FakeTransport):
@@ -158,7 +168,8 @@ def test_too_many_assignments_suggests_gc(monkeypatch) -> None:
     monkeypatch.setattr(cli_mod, "_make_client", lambda state: ColabClient(transport=_Boom()))
     result = runner.invoke(cli_mod.app, ["sessions"])
     assert result.exit_code == 1
-    assert "gc --release-orphans" in result.output
+    assert "colabctl sessions" in result.output
+    assert "release-orphans" not in result.output  # those may be someone's live work
 
 
 def test_exec_streams_output_without_duplicating(monkeypatch) -> None:

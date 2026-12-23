@@ -1,130 +1,133 @@
 #!/usr/bin/env python3
-"""Check the custom Colab transport for protocol drift and end-to-end breakage.
+"""Check that colabctl's direct Colab transports still work against the real service.
 
-The scheduled check allocates a low-cost T4 runtime, fingerprints the raw assignments
-and ccu-info response shapes, executes code, round-trips a file through the Contents API,
-and tears the runtime down.
+For each of the official API (``api``) and the ``/tun/m/*`` protocol (``native``) this
+allocates a CPU runtime, runs code, round-trips a file, and releases it. It also compares the
+shape of the raw protocol responses with the reviewed fixture under ``tests/fixtures``.
 
-Response shapes are compared with the reviewed fixture under tests/fixtures. Exit code 0
-means healthy; exit code 1 means the protocol shape changed or an end-to-end operation failed.
+The outcome names the cause, because each needs a different reaction:
 
-Run manually with:
+* ``healthy``: everything works.
+* ``unavailable``: Colab would not hand out a runtime. Says nothing about colabctl; exit 0.
+* ``login``: the stored credentials were refused. Renew them; the code is fine.
+* ``drift``: everything works, but a response changed shape.
+* ``broken``: an operation failed.
 
-    COLABCTL_ENABLE_NATIVE=1 uv run --extra native python .github/canary/run.py
+Run manually with::
+
+    uv run --extra native python .github/canary/run.py
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
-import traceback
 import uuid
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from colabctl.auth import ADCAuthProvider
 from colabctl.drift import compare_structural_snapshot, structural_snapshot
-from colabctl.models import Accelerator
-from colabctl.transport.native.client import (
-    ASSIGNMENTS_PATH,
-    COLAB_DOMAIN,
-    ColabBackendClient,
-)
-from colabctl.transport.native.contents import ContentsTransfer
-from colabctl.transport.native.kernel import NativeKernel
+from colabctl.errors import ApiAccessError, AuthError, CapacityUnavailableError
+from colabctl.models import Accelerator, RuntimeSpec
+from colabctl.state import StateStore
+from colabctl.transport.api import ColabApiTransport
+from colabctl.transport.native import NativeColabTransport
+from colabctl.transport.native.client import ASSIGNMENTS_PATH, COLAB_DOMAIN
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINE = REPO_ROOT / "tests" / "fixtures" / "colab_protocol_baseline.json"
+#: Worst last; the overall outcome is the worst one seen.
+SEVERITY = ("healthy", "unavailable", "drift", "login", "broken")
 
 
-async def native_canary() -> dict[str, Any]:
-    """Exercise the custom transport and capture its provider response shapes."""
-    auth = ADCAuthProvider()
-    http = httpx.AsyncClient(timeout=60.0)
-    client = ColabBackendClient(http, token_provider=auth.as_token_callable())
-    endpoint: str | None = None
+def outcome_of(error: BaseException) -> str:
+    """What kind of problem an exception is."""
+    if isinstance(error, CapacityUnavailableError):
+        return "unavailable"
+    if isinstance(error, (AuthError, ApiAccessError)):
+        return "login"
+    return "broken"
+
+
+async def exercise(transport: NativeColabTransport, directory: Path) -> None:
+    """One runtime's whole life, always released at the end."""
+    name = f"canary-{uuid.uuid4().hex[:8]}"
+    await transport.allocate(RuntimeSpec(accelerator=Accelerator.NONE, name=name))
     try:
-        assignment = await client.assign(accelerator=Accelerator.T4, notebook_id=uuid.uuid4())
-        endpoint = assignment.endpoint
-        rpi = assignment.runtime_proxy_info
-        assert rpi is not None
-
-        raw_assignments = await client._request_json("GET", f"{COLAB_DOMAIN}{ASSIGNMENTS_PATH}")
-        raw_ccu = await client.ccu_info()
-        fingerprints, skeletons = structural_snapshot(
-            {"assignments": raw_assignments, "ccu-info": raw_ccu}
-        )
-
-        kernel = NativeKernel(rpi.url, rpi.token)
-        await kernel.start()
-        result = await kernel.execute("print(6 * 7)", timeout=60)
-        exec_ok = "42" in result.text
-        await kernel.stop()
-
-        transfer = ContentsTransfer(client)
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "canary.bin"
-            source.write_bytes(b"colabctl-canary" * 64)
-            await transfer.upload(rpi.url, rpi.token, source, "colabctl_canary.bin")
-            destination = Path(directory) / "canary.out"
-            await transfer.download(
-                rpi.url,
-                rpi.token,
-                "colabctl_canary.bin",
-                destination,
-            )
-            transfer_ok = destination.read_bytes() == source.read_bytes()
-
-        return {
-            "ok": bool(exec_ok and transfer_ok),
-            "exec_ok": exec_ok,
-            "transfer_ok": transfer_ok,
-            "fingerprints": fingerprints,
-            "skeletons": skeletons,
-        }
+        result = await transport.execute(name, "print(6 * 7)", timeout=60)
+        if "42" not in result.text:
+            raise RuntimeError(f"unexpected output: {result.text!r}")
+        source, back = directory / f"{name}.bin", directory / f"{name}.out"
+        source.write_bytes(os.urandom(4096))
+        await transport.upload(name, source, "canary file.bin")
+        await transport.download(name, "canary file.bin", back)
+        if back.read_bytes() != source.read_bytes():
+            raise RuntimeError("a file came back different")
     finally:
-        try:
-            if endpoint is not None:
-                await client.unassign(endpoint)
-        finally:
-            await http.aclose()
+        await transport.stop(name)
 
 
-def check_baseline(native: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Compare captured fingerprints with the reviewed baseline."""
-    fingerprints = native.get("fingerprints") or {}
-    skeletons = native.get("skeletons") or {}
-    if not BASELINE.exists():
-        return compare_structural_snapshot(fingerprints, skeletons, None)
-    return compare_structural_snapshot(
-        fingerprints,
-        skeletons,
-        json.loads(BASELINE.read_text()),
+async def check_shapes(transport: NativeColabTransport) -> list[str]:
+    """Differences between today's raw responses and the reviewed ones."""
+    client = transport._client
+    fingerprints, skeletons = structural_snapshot(
+        {
+            "assignments": await client._request_json("GET", f"{COLAB_DOMAIN}{ASSIGNMENTS_PATH}"),
+            "ccu-info": await client.ccu_info(),
+        }
     )
+    same, notes = compare_structural_snapshot(
+        fingerprints, skeletons, json.loads(BASELINE.read_text())
+    )
+    return [] if same else notes
 
 
-async def main() -> None:
-    """Run the compatibility checks and exit nonzero on drift or breakage."""
+async def main() -> int:
+    """Run every check, print what was found, and return the exit code."""
     results: dict[str, Any] = {}
-    try:
-        results["native"] = await native_canary()
-    except Exception:
-        results["native"] = {"ok": False, "error": traceback.format_exc()[-600:]}
+    outcomes = ["healthy"]
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        auth = ADCAuthProvider()
+        transports: dict[str, NativeColabTransport] = {
+            "api": ColabApiTransport.create(auth, state=StateStore(home=directory / "api")),
+            "native": NativeColabTransport.create(
+                auth, state=StateStore(home=directory / "native"), allow_native=True
+            ),
+        }
+        for name, transport in transports.items():
+            try:
+                await auth.token()
+                if name == "api" and not auth.quota_project_id:
+                    results[name] = "skipped: set the COLABCTL_QUOTA_PROJECT secret to check it"
+                    continue
+                await exercise(transport, directory)
+                results[name] = "healthy"
+            except Exception as exc:
+                outcomes.append(outcome_of(exc))
+                results[name] = f"{outcomes[-1]}: {type(exc).__name__}: {str(exc)[:400]}"
+        try:
+            notes = await check_shapes(transports["native"])
+            outcomes.append("drift" if notes else "healthy")
+            results["shapes"] = notes or "unchanged"
+        except Exception as exc:
+            outcomes.append(outcome_of(exc))
+            results["shapes"] = f"{outcomes[-1]}: {type(exc).__name__}: {str(exc)[:400]}"
+        for transport in transports.values():
+            await transport.aclose()
 
-    healthy_baseline, notes = check_baseline(results["native"])
-    results["baseline"] = notes
-
-    native_ok = bool(results["native"].get("ok"))
-    overall = native_ok and healthy_baseline
-
-    print(json.dumps(results, indent=2, default=str), flush=True)
-    print("\nCANARY", "HEALTHY" if overall else "UNHEALTHY", flush=True)
-    sys.exit(0 if overall else 1)
+    overall = max(outcomes, key=SEVERITY.index)
+    print(json.dumps(results, indent=2, default=str))
+    print(f"\nCANARY {overall.upper()}", flush=True)
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output).open("a", encoding="utf-8") as handle:
+            handle.write(f"outcome={overall}\n")
+    return 0 if overall in ("healthy", "unavailable") else 1
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

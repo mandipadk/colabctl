@@ -4,8 +4,8 @@ The CLI has no ``--json`` mode, so this module is the single source of truth for
 turning its printed lines into typed models. Every pattern here is grounded in
 observed CLI output and the CLI's ``session.py::_format_session_line``
 (the CLI's own single source of truth for display lines). It is pinned to CLI
-**v0.5.7**; a contract change should surface as a :class:`ParseError`, never a
-silent mis-parse.
+the versions between ``OLDEST_CLI_VERSION`` and ``PINNED_CLI_VERSION``; a contract change
+should surface as a :class:`ParseError`, never a silent mis-parse.
 
 Grammar (verified):
     [colab] Creating session 'NAME'...
@@ -27,19 +27,38 @@ import re
 
 from colabctl.errors import (
     AcceleratorUnavailableError,
+    AuthError,
+    CapacityUnavailableError,
     ParseError,
     QuotaExceededError,
     ScopeError,
     TooManyAssignmentsError,
 )
-from colabctl.models import Accelerator, SessionInfo, SessionStatus, Variant
+from colabctl.models import Accelerator, MachineShape, SessionInfo, SessionStatus, Variant
 
-#: CLI version this grammar was verified against.
-PINNED_CLI_VERSION = "0.5.7"
+#: Newest CLI version this grammar was verified against, and the oldest it still reads.
+PINNED_CLI_VERSION = "0.8.1"
+OLDEST_CLI_VERSION = "0.5.7"
+
+
+def version_tuple(version: str | None) -> tuple[int, ...]:
+    """``"0.8.1rc1"`` as ``(0, 8, 1)``; empty when unknown, which compares lowest."""
+    return tuple(int(n) for n in re.findall(r"(?:^|\.)(\d+)", version or "")[:3])
+
+
+def is_tested_version(version: str) -> bool:
+    """Whether ``version`` falls inside the range this parser was checked against."""
+    return (
+        version_tuple(OLDEST_CLI_VERSION)
+        <= version_tuple(version)
+        <= version_tuple(PINNED_CLI_VERSION)
+    )
+
 
 _SESSION_LINE = re.compile(
     r"^\[(?P<name>[^\]]*)\]\s+(?P<endpoint>\S+)"
     r"\s+\|\s+Hardware:\s+(?P<hw>\S+)"
+    r"(?:\s+\|\s+Shape:\s+(?P<shape>[^|]+?))?"  # since v0.8
     r"\s+\|\s+Variant:\s+(?P<variant>\S+)"
     r"(?:\s+\|\s+Status:\s+(?P<status>.+?))?\s*$"
 )
@@ -101,6 +120,12 @@ def parse_session_line(line: str) -> SessionInfo | None:
         variant=_variant_from_label(m.group("variant")),
         status=status,
         running=running,
+        machine_shape=(
+            MachineShape.HIGH_RAM
+            if "high" in (m.group("shape") or "").lower()
+            else MachineShape.STANDARD
+        ),
+        transport="cli",
     )
 
 
@@ -180,13 +205,29 @@ def raise_for_known_errors(*, stdout: str, stderr: str, returncode: int, argv: l
             "(no quota/entitlement on this tier).",
             accelerator=m.group("acc"),
         )
-    if "TooManyAssignments" in blob or "too many assignments" in blob.lower():
-        raise TooManyAssignmentsError(blob.strip())
+    lowered = blob.lower()
+    if (
+        "TooManyAssignments" in blob
+        or "too many assignments" in lowered
+        or "precondition failed" in lowered
+        or re.search(r"\b412\b", blob)
+    ):
+        raise TooManyAssignmentsError(
+            "Colab refused a new runtime: this account already has as many as it may run at "
+            "once, or has hit a temporary usage limit."
+        )
+    if re.search(r"\b50[234]\b", blob) or "allocation request for" in lowered:
+        raise CapacityUnavailableError(
+            "Colab has no such runtime for this account right now (its allocator answered "
+            "'service unavailable')."
+        )
     if (
         "SCOPE_NOT_PERMITTED" in blob
         or "insufficient authentication scopes" in blob
         or ("colaboratory" in blob and "scope" in blob.lower())
     ):
         raise ScopeError(blob.strip())
+    if "reauth" in lowered or "invalid_grant" in lowered:
+        raise AuthError("The Google login has expired.")
     if "QUOTA_EXCEEDED" in blob or ("compute units" in blob.lower() and "exhaust" in blob.lower()):
         raise QuotaExceededError(blob.strip())

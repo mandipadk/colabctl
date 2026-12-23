@@ -18,7 +18,7 @@ async def test_probe_warns_on_version_drift(monkeypatch, caplog):
     monkeypatch.setattr(transport, "_run", _fake_run("Version: 9.9.9"))
     with caplog.at_level("WARNING", logger="colabctl.transport.cli"):
         await transport._ensure_probed()
-    assert any("differs from the pinned" in r.message for r in caplog.records)
+    assert any("differs from the versions" in r.message for r in caplog.records)
 
 
 async def test_probe_silent_when_pinned(monkeypatch, caplog):

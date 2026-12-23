@@ -46,8 +46,15 @@ def test_spend_report_healthy_is_clean() -> None:
 
 def test_spend_report_zero_balance_blocks() -> None:
     ccu = CcuInfo.from_raw({"currentBalance": 0.0})
-    blockers, _ = spend_report(ccu, [Accelerator.T4])
+    blockers, _ = spend_report(ccu, [Accelerator.A100])
     assert blockers and "balance" in blockers[0]
+
+
+def test_spend_report_zero_balance_still_allows_free_hardware() -> None:
+    # Accounts without a subscription always show a zero balance, and get T4s regardless.
+    ccu = CcuInfo.from_raw({"currentBalance": 0.0})
+    blockers, warnings = spend_report(ccu, [Accelerator.A100, Accelerator.T4])
+    assert blockers == [] and "balance" in warnings[0]
 
 
 def test_spend_report_low_runway_warns() -> None:

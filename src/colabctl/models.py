@@ -74,6 +74,11 @@ class MachineShape(enum.IntEnum):
     HIGH_RAM = 1
 
 
+#: Accelerators Colab offers with a choice of machine shape. The rest come in one shape only,
+#: and asking for high memory on them is rejected.
+HIGH_RAM_ACCELERATORS = frozenset({Accelerator.NONE, Accelerator.T4, Accelerator.A100})
+
+
 # ---------------------------------------------------------------------------
 # Assignment / proxy (verified backend response shapes)
 # ---------------------------------------------------------------------------
@@ -104,6 +109,8 @@ class Assignment(BaseModel):
     variant: Variant = Variant.DEFAULT
     machine_shape: MachineShape = Field(default=MachineShape.STANDARD, alias="machineShape")
     runtime_proxy_info: RuntimeProxyInfo | None = Field(default=None, alias="runtimeProxyInfo")
+    #: The official API's resource id (``runtimes/<runtime_id>``), when it came from there.
+    runtime_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +128,12 @@ class RuntimeSpec(BaseModel):
     accelerator: Accelerator = Accelerator.T4
     machine_shape: MachineShape = MachineShape.STANDARD
     name: str | None = None
+    #: Release the runtime by itself once nothing has run on it for this long.
     idle_timeout_seconds: int | None = None
+    #: Release the runtime by itself after this long, even if code is still running.
+    max_lifetime_seconds: int | None = None
+    #: Pin the Colab runtime image (official API only), e.g. ``"2026.07"``.
+    runtime_version: str | None = None
 
     @property
     def variant(self) -> Variant:
@@ -144,6 +156,22 @@ class SessionInfo(BaseModel):
     status: SessionStatus = SessionStatus.UNKNOWN
     running: str | None = None  # the file/cell currently executing, when BUSY
     last_execution: str | None = None
+    machine_shape: MachineShape = MachineShape.STANDARD
+    #: Which transport owns this session (``api`` / ``native`` / ``cli``), when known.
+    transport: str | None = None
+
+    def summary(self) -> dict[str, Any]:
+        """The session as plain data, for ``--json`` and the MCP tools."""
+        return {
+            "name": self.name,
+            "endpoint": self.endpoint,
+            "accelerator": self.accelerator.value,
+            "hardware": self.hardware_label,
+            "variant": self.variant.value,
+            "status": self.status.value,
+            "high_memory": self.machine_shape is MachineShape.HIGH_RAM,
+            "transport": self.transport,
+        }
 
     @property
     def hardware_label(self) -> str:
@@ -225,6 +253,9 @@ class ExecutionResult(BaseModel):
     status: Literal["ok", "error", "abort"] = "ok"
     execution_count: int | None = None
     outputs: list[Output] = Field(default_factory=list)
+    #: The connection dropped and was restored while this ran. The code was unaffected, but
+    #: output printed in the moment of the drop may be missing.
+    output_gap: bool = False
 
     @property
     def ok(self) -> bool:

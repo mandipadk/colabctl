@@ -54,6 +54,7 @@ class ADCAuthProvider(AuthProvider):
     def _sync_token(self) -> str:
         try:
             import google.auth
+            import google.auth.exceptions
             from google.auth.transport.requests import Request
         except ImportError as exc:  # pragma: no cover - only without the extra
             raise AuthError(
@@ -73,7 +74,12 @@ class ADCAuthProvider(AuthProvider):
                     message=r"Your application has authenticated using end user credentials.*",
                     category=UserWarning,
                 )
-                creds, _ = google.auth.default(scopes=self._scopes)
+                try:
+                    creds, _ = google.auth.default(scopes=self._scopes)
+                except google.auth.exceptions.DefaultCredentialsError as exc:
+                    raise AuthError(
+                        "No Google login found (Application Default Credentials)."
+                    ) from exc
         # User creds ignore scopes= in default(); re-apply when supported.
         if getattr(creds, "requires_scopes", False):
             creds = creds.with_scopes(self._scopes)

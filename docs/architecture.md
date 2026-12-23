@@ -12,7 +12,7 @@ surface while each provider keeps its own allocation, execution, status, and cle
     TransportAdapter                       Backend
     interactive runtimes                   batch jobs
           │                                  │
-    cli · native · browser       colab · modal · vertex · hf
+    api · cli · native · browser colab · modal · vertex · hf
                                   kaggle · runpod · vast
                                              │
                                       BackendRouter
@@ -26,13 +26,36 @@ collect a result, and cancel. Colab implements both shapes.
 
 ## Colab transports
 
-- The official `google-colab-cli` transport is the default and ships with the `cli` extra.
-- The custom `/tun/m/*` transport uses the CLI name `native`. It has no external binary
-  dependency and adds cross-process attach, streaming kernel output, keep-alive, interrupt, and
-  file transfer. It is disabled until the user sets `COLABCTL_ENABLE_NATIVE=1` or opts in through
-  the Python API.
-- The browser transport connects through Colab's MCP tools in a logged-in tab. It serves
-  interactive browser workflows and has narrower allocation and teardown support.
+- `api` creates and releases runtimes through Google's official Colab API. Code runs over the
+  runtime's Jupyter kernel, and files move through its Jupyter server.
+- `cli` drives Google's `google-colab-cli`, which ships with the `cli` extra.
+- `native` creates runtimes through the `/tun/m/*` protocol that the Colab website uses and shares
+  everything else with `api`. It is disabled until the user sets `COLABCTL_ENABLE_NATIVE=1` or
+  opts in through the Python API.
+- `browser` connects through Colab's MCP tools in a logged-in tab. It serves interactive browser
+  workflows and has narrower allocation and teardown support.
+- `auto`, the default, creates runtimes with `api`, or with `cli` if the account cannot use the
+  API. It sends work on an existing session to the transport that created it.
+
+## Allocation
+
+A refusal is sorted by what would change it. *Not on this plan* drops that accelerator from the
+list. *Not available right now* moves to the next choice, and the whole list is retried while
+`wait` lasts. *Too many runtimes* and login problems are raised at once.
+
+A request that times out may still have created a runtime. The official API is asked again with
+the same request identifier, which returns that runtime instead of making another; `native` first
+looks for a runtime with the same notebook identifier. If the client is interrupted while it
+waits, it releases what it asked for.
+
+## Automatic release
+
+`autostop` starts a small process on the runtime. It asks the local Jupyter server when a kernel
+was last active, checks for running detached jobs, and releases the runtime from the inside when
+the limit passes. If it cannot tell whether the runtime is idle, it does nothing. File transfers
+are invisible to the kernel, so the client marks the runtime as in use while they run. Runtimes
+that are to be released at the end of a program get a one-hour limit, in case the program dies
+first.
 
 ## Persistent local state
 
@@ -40,6 +63,9 @@ The state store records sessions, detached jobs, audit entries, and spend estima
 atomic, lock-guarded JSON document. A runtime created by one process can be attached or stopped
 by another process. Reconciliation compares local records with the provider's live assignments,
 and garbage collection can remove stale records or release untracked runtimes when requested.
+
+Environment values passed to a job by name are read again when it starts and are not recorded;
+values written on the command line are.
 
 Credentials do not belong in the state document. colabctl keeps them in the OS keychain or an
 encrypted file when those stores are configured.
@@ -53,7 +79,10 @@ the client disconnects.
 The local record stores the job specification and runtime identity. When `status` or `result`
 observes that a resumable job lost its runtime, colabctl can allocate another runtime and relaunch
 the specification. The application remains responsible for writing checkpoints to external
-storage and restoring them on startup. Recovery currently depends on a later client poll, and
+storage and restoring them on startup. A lock lets only one process relaunch a job. If the runtime
+may have released itself, because one of its own limits had time to pass since the job was last
+seen running, the job may have finished: it becomes `LOST` and is only run again by `job resume`.
+Recovery currently depends on a later client poll, and
 runtime-local log bytes can be lost with the runtime.
 
 ## Routing and costs
@@ -67,7 +96,7 @@ or account for every storage, egress, concurrency, and delayed-billing charge.
 
 ## Data movement
 
-The custom transport moves files through the runtime's Jupyter contents and files APIs. Uploads
+The `api` and `native` transports move files through the runtime's Jupyter contents and files APIs. Uploads
 use chunks, and downloads use HTTP ranges. Drive helpers can move checkpoints between the
 runtime and a user-owned Drive location without routing the bytes through the local client.
 

@@ -19,12 +19,15 @@ a faithful API simulator.
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from colabctl.errors import FileTransferError
+from colabctl.observability import retry_async
 from colabctl.transport.native.client import ColabBackendClient
 
 #: ``on_progress(bytes_done, total_bytes)``; total may be 0 if unknown.
@@ -33,8 +36,25 @@ ProgressCallback = Callable[[int, int], None]
 _DEFAULT_CHUNK = 4 * 1024 * 1024  # 4 MiB per request
 
 
+def _url_path(remote_path: str) -> str:
+    """The path as the contents API wants it: rooted at ``/``, percent-encoded."""
+    return quote(remote_path.lstrip("/"))
+
+
 def _ceil_div(n: int, d: int) -> int:
     return -(-n // d)
+
+
+#: Returns the proxy's (url, token), renewed if need be. Asked before every request, because
+#: tokens last an hour and a large transfer can take longer.
+ProxyAccess = Callable[[], Awaitable[tuple[str, str]]]
+
+
+def _fixed(url: str, token: str) -> ProxyAccess:
+    async def access() -> tuple[str, str]:
+        return url, token
+
+    return access
 
 
 class ContentsTransfer:
@@ -43,6 +63,12 @@ class ContentsTransfer:
     def __init__(self, client: ColabBackendClient, *, chunk_size: int = _DEFAULT_CHUNK) -> None:
         self._client = client
         self._chunk = chunk_size
+
+    async def _send(
+        self, access: ProxyAccess, method: str, path: str, **kwargs: Any
+    ) -> httpx.Response:
+        url, token = await access()
+        return await self._client.proxy_request(method, url, path, proxy_token=token, **kwargs)
 
     # -- upload -------------------------------------------------------------
 
@@ -54,9 +80,11 @@ class ContentsTransfer:
         remote_path: str,
         *,
         on_progress: ProgressCallback | None = None,
+        renew: ProxyAccess | None = None,
     ) -> None:
+        access = renew or _fixed(proxy_url, proxy_token)
         size = local_path.stat().st_size
-        path = remote_path.lstrip("/")
+        path = _url_path(remote_path)
         nchunks = max(1, _ceil_div(size, self._chunk))
         sent = 0
         with local_path.open("rb") as f:
@@ -69,11 +97,10 @@ class ContentsTransfer:
                 }
                 if nchunks > 1:
                     body["chunk"] = -1 if index == nchunks - 1 else index + 1
-                resp = await self._client.proxy_request(
+                resp = await self._send(
+                    access,
                     "PUT",
-                    proxy_url,
                     f"/api/contents/{path}",
-                    proxy_token=proxy_token,
                     json_body=body,
                 )
                 if resp.status_code not in (200, 201):
@@ -84,17 +111,14 @@ class ContentsTransfer:
                 sent += len(data)
                 if on_progress is not None:
                     on_progress(sent, size)
-        await self._verify_size(proxy_url, proxy_token, path, expected=size)
+        await self._verify_size(access, path, expected=size)
 
-    async def _verify_size(
-        self, proxy_url: str, proxy_token: str, path: str, *, expected: int
-    ) -> None:
+    async def _verify_size(self, access: ProxyAccess, path: str, *, expected: int) -> None:
         """Best-effort integrity check: the server's reported file size matches what we sent."""
-        resp = await self._client.proxy_request(
+        resp = await self._send(
+            access,
             "GET",
-            proxy_url,
             f"/api/contents/{path}",
-            proxy_token=proxy_token,
             params={"content": "0"},
         )
         if resp.status_code != 200:
@@ -118,16 +142,34 @@ class ContentsTransfer:
         local_path: Path,
         *,
         on_progress: ProgressCallback | None = None,
+        renew: ProxyAccess | None = None,
     ) -> None:
-        path = remote_path.lstrip("/")
-        if await self._download_ranged(proxy_url, proxy_token, path, local_path, on_progress):
+        # Write beside the target and rename at the end, so a failed download never leaves a
+        # truncated file under the real name (or destroys a good one).
+        partial = local_path.with_name(local_path.name + ".part")
+        try:
+            await self._download(
+                renew or _fixed(proxy_url, proxy_token), remote_path, partial, on_progress
+            )
+            partial.replace(local_path)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    async def _download(
+        self,
+        access: ProxyAccess,
+        remote_path: str,
+        local_path: Path,
+        on_progress: ProgressCallback | None,
+    ) -> None:
+        path = _url_path(remote_path)
+        if await self._download_ranged(access, path, local_path, on_progress):
             return
         # Fallback: a single contents GET returning the file as base64.
-        resp = await self._client.proxy_request(
+        resp = await self._send(
+            access,
             "GET",
-            proxy_url,
             f"/api/contents/{path}",
-            proxy_token=proxy_token,
             params={"content": "1", "type": "file", "format": "base64"},
         )
         if resp.status_code != 200:
@@ -145,18 +187,16 @@ class ContentsTransfer:
 
     async def _download_ranged(
         self,
-        proxy_url: str,
-        proxy_token: str,
+        access: ProxyAccess,
         path: str,
         local_path: Path,
         on_progress: ProgressCallback | None,
     ) -> bool:
         """Stream the file via ranged ``/files/`` GETs; return False to signal fallback."""
-        first = await self._client.proxy_request(
+        first = await self._send(
+            access,
             "GET",
-            proxy_url,
             f"/files/{path}",
-            proxy_token=proxy_token,
             headers={"Range": f"bytes=0-{self._chunk - 1}"},
         )
         if first.status_code == 200:  # no Range support, but the whole body came back
@@ -174,19 +214,19 @@ class ContentsTransfer:
                 on_progress(done, total)
             while total is not None and done < total:
                 end = min(done + self._chunk, total) - 1
-                resp = await self._client.proxy_request(
-                    "GET",
-                    proxy_url,
-                    f"/files/{path}",
-                    proxy_token=proxy_token,
-                    headers={"Range": f"bytes={done}-{end}"},
-                )
-                if resp.status_code not in (200, 206):
-                    raise FileTransferError(
-                        f"ranged download of {path} failed at byte {done}: HTTP {resp.status_code}"
+                resp = await retry_async(
+                    lambda start=done, stop=end: self._send(  # type: ignore[misc]
+                        access,
+                        "GET",
+                        f"/files/{path}",
+                        headers={"Range": f"bytes={start}-{stop}"},
                     )
-                if not resp.content:
-                    break
+                )
+                if resp.status_code != 206 or not resp.content:
+                    raise FileTransferError(
+                        f"download of {path} stopped at byte {done} of {total}: "
+                        f"HTTP {resp.status_code}"
+                    )
                 out.write(resp.content)
                 done += len(resp.content)
                 if on_progress is not None and total is not None:

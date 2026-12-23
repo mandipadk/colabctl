@@ -17,6 +17,8 @@ import contextlib
 import uuid
 from dataclasses import dataclass, field
 
+from colabctl.allocation import allocate_first
+from colabctl.autostop import set_autostop
 from colabctl.backends.base import (
     Backend,
     BackendCapabilities,
@@ -26,8 +28,24 @@ from colabctl.backends.base import (
     JobState,
 )
 from colabctl.errors import ColabctlError
-from colabctl.models import RuntimeSpec
+from colabctl.models import SessionInfo
+from colabctl.observability import get_logger
 from colabctl.transport.base import TransportAdapter
+
+_log = get_logger("backends.colab")
+
+
+async def allocate_for(transport: TransportAdapter, spec: JobSpec) -> SessionInfo:
+    """Allocate what a job asks for: its accelerator ladder, wait and machine shape."""
+    from colabctl.sdk.client import build_specs
+
+    ladder = list(dict.fromkeys([spec.accelerator, *spec.fallback_accelerators]))
+    return await allocate_first(
+        transport,
+        build_specs(ladder, name=spec.name, high_mem=spec.high_mem, say=_log.warning),
+        wait=spec.wait,
+        on_progress=_log.warning,
+    )
 
 
 def _install_code(requirements: list[str]) -> str:
@@ -36,6 +54,10 @@ def _install_code(requirements: list[str]) -> str:
         "import subprocess, sys\n"
         f"subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', {pkgs}], check=True)\n"
     )
+
+
+#: Transports that use only Google's published tools and API.
+SANCTIONED_POSTURE = {"cli": "sanctioned", "api": "sanctioned", "auto": "sanctioned"}
 
 
 @dataclass
@@ -72,7 +94,7 @@ class ColabBackend(Backend):
             # provides cross-process records for custom-transport Colab jobs.
             persistent=False,
             requires_account=True,
-            tos_posture="sanctioned" if self._transport.name == "cli" else "gray-area",
+            tos_posture=SANCTIONED_POSTURE.get(self._transport.name, "gray-area"),
             notes=[
                 f"via the {self._transport.name!r} transport",
                 "Job records are in-process and do not survive the submitting process. "
@@ -135,10 +157,15 @@ class ColabBackend(Backend):
     async def _execute(self, job: _Job) -> None:
         job.info.state = JobState.RUNNING
         try:
-            session = await self._transport.allocate(
-                RuntimeSpec(accelerator=job.spec.accelerator, name=job.spec.name)
-            )
+            session = await allocate_for(self._transport, job.spec)
             job.session = session.name
+            if job.spec.idle_timeout or job.spec.max_lifetime:
+                await set_autostop(
+                    self._transport,
+                    session.name,
+                    idle=job.spec.idle_timeout,
+                    max_lifetime=job.spec.max_lifetime,
+                )
             if job.spec.requirements:
                 install = await self._transport.execute(
                     session.name, _install_code(job.spec.requirements), timeout=job.spec.timeout
@@ -164,10 +191,22 @@ class ColabBackend(Backend):
         except asyncio.CancelledError:
             job.info.state = JobState.CANCELLED
             raise
-        except ColabctlError as exc:
+        except Exception as exc:
+            # Any failure at all must end the job: one stuck in RUNNING would wait forever.
             job.info.state = JobState.FAILED
-            job.error = str(exc)
+            job.error = str(exc) or type(exc).__name__
+            partial = getattr(exc, "partial_output", "")
+            if partial:
+                job.stdout = partial
+                job.logbuf.append(partial)
         finally:
             if job.session is not None:
-                with contextlib.suppress(ColabctlError):
+                try:
                     await self._transport.stop(job.session)
+                except Exception as exc:
+                    _log.warning(
+                        "could not release runtime %r: %s. Release it with `colabctl stop %s`.",
+                        job.session,
+                        exc,
+                        job.session,
+                    )

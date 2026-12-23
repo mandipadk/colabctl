@@ -150,3 +150,22 @@ def test_raise_for_known_errors_noop_on_clean_output():
     parser.raise_for_known_errors(
         stdout="[colab] Session READY.", stderr="", returncode=0, argv=["new"]
     )
+
+
+def test_session_line_with_shape() -> None:
+    # Since google-colab-cli 0.8.
+    line = "[a] gpu-1 | Hardware: T4 | Shape: High-RAM | Variant: GPU | Status: IDLE"
+    info = parser.parse_session_line(line)
+    assert info is not None
+    assert info.machine_shape.name == "HIGH_RAM"
+    assert info.accelerator.value == "T4" and info.status.value == "IDLE"
+    standard = parser.parse_session_line(
+        "[a] m-1 | Hardware: CPU | Shape: Standard | Variant: DEFAULT"
+    )
+    assert standard is not None and standard.machine_shape.name == "STANDARD"
+
+
+def test_tested_version_range() -> None:
+    assert parser.is_tested_version("0.8.1rc1") and parser.is_tested_version("0.5.7")
+    assert not parser.is_tested_version("0.9.0") and not parser.is_tested_version("0.5.6")
+    assert parser.version_tuple(None) == ()

@@ -14,8 +14,10 @@ aren't installed. Run with:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -33,6 +35,7 @@ pytest.importorskip("jupyter_server")
 pytest.importorskip("jupyter_kernel_client")
 pytest.importorskip("ipykernel")
 
+from colabctl.errors import ExecutionTimeoutError, KernelDiedError  # noqa: E402
 from colabctl.transport.native.kernel import NativeKernel  # noqa: E402
 
 
@@ -59,6 +62,7 @@ def jupyter_server():
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     url = f"http://127.0.0.1:{port}"
     try:
@@ -78,9 +82,13 @@ def jupyter_server():
             pytest.skip("jupyter server did not come up in time")
         yield url, token
     finally:
+        # Its own process group, so that kernels a slow shutdown leaves behind go with it.
         proc.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=10)
+            proc.wait(timeout=5)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
 
 
 async def test_native_kernel_executes_on_real_jupyter(jupyter_server):
@@ -106,3 +114,110 @@ async def test_native_kernel_streams_outputs(jupyter_server):
         assert "".join(seen)  # outputs streamed via the hook
     finally:
         await kernel.stop()
+
+
+@pytest.fixture
+async def kernel(jupyter_server):
+    k = NativeKernel(*jupyter_server)
+    try:
+        yield k
+    finally:
+        await k.stop()
+
+
+async def test_silent_cell_longer_than_the_library_default_timeout(kernel):
+    # jupyter-kernel-client defaults to 10s; the result of a longer cell must not be lost.
+    result = await kernel.execute("import time; time.sleep(11); print('done')")
+    assert result.ok
+    assert result.text == "done\n"
+
+
+async def test_timeout_interrupts_the_cell_and_keeps_partial_output(kernel):
+    started = time.monotonic()
+    with pytest.raises(ExecutionTimeoutError) as info:
+        await kernel.execute(
+            "import time\nprint('before', flush=True)\ntime.sleep(30)\nprint('after')", timeout=1.5
+        )
+    assert time.monotonic() - started < 8
+    assert info.value.partial_output.startswith("before")
+    assert "interrupted" in str(info.value)
+    # The kernel is free again and keeps its state.
+    assert (await kernel.execute("print(time.__name__)", timeout=5)).text == "time\n"
+
+
+async def test_dropped_connection_mid_cell_resumes_with_no_output_lost(kernel):
+    await kernel.execute("import time")
+    seen: list[str] = []
+
+    async def drop_soon():
+        await asyncio.sleep(1.2)
+        kernel._ws.kernel_socket.close()
+
+    dropper = asyncio.create_task(drop_soon())
+    result = await kernel.execute(
+        "for i in range(6):\n    print(i, flush=True); time.sleep(0.6)",
+        on_output=lambda o: seen.append(o.text),
+    )
+    await dropper
+    assert result.ok
+    assert result.text.split() == [str(i) for i in range(6)]
+    assert "".join(seen).split() == [str(i) for i in range(6)]
+
+
+async def test_dropped_connection_between_cells_is_transparent(kernel):
+    await kernel.execute("x = 41")
+    kernel._ws.kernel_socket.close()
+    await asyncio.sleep(0.5)
+    assert (await kernel.execute("print(x + 1)")).text == "42\n"
+
+
+async def test_kernel_death_is_reported_not_waited_for(kernel):
+    with pytest.raises(KernelDiedError):
+        await kernel.execute("import os; os._exit(1)", timeout=30)
+
+
+async def test_second_client_shares_variables_through_the_kernel_id(jupyter_server, kernel):
+    await kernel.execute("shared = 7")
+    other = NativeKernel(*jupyter_server, kernel_id=kernel.kernel_id)
+    try:
+        assert (await other.execute("print(shared)")).text == "7\n"
+    finally:
+        await other.stop()
+
+
+async def test_unknown_kernel_id_starts_a_new_kernel(jupyter_server):
+    k = NativeKernel(*jupyter_server, kernel_id="00000000-0000-0000-0000-000000000000")
+    try:
+        assert (await k.execute("print(1)")).text == "1\n"
+        assert k.kernel_id != "00000000-0000-0000-0000-000000000000"
+    finally:
+        await k.stop()
+
+
+async def test_timeout_while_queued_does_not_interrupt_the_other_cell(jupyter_server, kernel):
+    await kernel.execute("import time")
+    other = NativeKernel(*jupyter_server, kernel_id=kernel.kernel_id)
+    try:
+        await other.start()
+        running = asyncio.create_task(kernel.execute("time.sleep(4); print('finished')"))
+        await asyncio.sleep(1)
+        with pytest.raises(ExecutionTimeoutError, match="has not started"):
+            await other.execute("print('late')", timeout=1)
+        assert (await running).text == "finished\n"
+    finally:
+        await other.stop()
+
+
+async def test_cancelling_the_caller_interrupts_the_cell(kernel):
+    await kernel.execute("import time")
+    task = asyncio.create_task(kernel.execute("time.sleep(30)"))
+    await asyncio.sleep(1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (await kernel.execute("print('free')", timeout=5)).text == "free\n"
+
+
+async def test_input_fails_instead_of_hanging(kernel):
+    result = await kernel.execute("input('? ')", timeout=10)
+    assert not result.ok

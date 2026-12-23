@@ -25,9 +25,10 @@ asyncio.run(main())
 
 ## Project status
 
-colabctl is in active development. The default Colab transport uses Google's official
-`google-colab-cli`. The custom `native` transport, durable sessions, file transfer, Drive
-checkpoint helpers, and Modal backend have also been checked against real accounts. Vertex AI,
+colabctl is in active development. It creates Colab runtimes through Google's official Colab
+API, and falls back to Google's official `google-colab-cli` when that API is not set up. Durable
+sessions, file transfer, detached jobs, Drive checkpoint helpers, and the Modal backend have been
+checked against real accounts. Vertex AI,
 Hugging Face Jobs, Kaggle, RunPod, and Vast.ai are implemented and covered by hermetic tests;
 their public status remains test-only until each live validation is repeated and documented.
 
@@ -59,20 +60,18 @@ extra.
 
 ## Authenticate with Colab
 
-The Colab transports use Google Application Default Credentials. colabctl wraps the login and
-reports the account, scopes, and Drive quota-project status:
+The Colab transports use Google Application Default Credentials. Log in, then name a Google
+Cloud project of yours for Google to count API requests against (a free project works):
 
 ```bash
 colabctl auth login
-colabctl auth status
-```
-
-Runtime-direct Drive transfers also need a quota project with the Drive API enabled:
-
-```bash
-gcloud services enable drive.googleapis.com --project=YOUR_PROJECT
+gcloud services enable colaboratory.googleapis.com --project=YOUR_PROJECT
 gcloud auth application-default set-quota-project YOUR_PROJECT
+colabctl doctor
 ```
+
+Without a project colabctl still works, through the `colab` tool and with fewer features.
+Runtime-direct Drive transfers also need `drive.googleapis.com` enabled in that project.
 
 Other backends use their provider credentials, such as `MODAL_TOKEN_ID` and
 `MODAL_TOKEN_SECRET`, `HF_TOKEN`, `RUNPOD_API_KEY`, `VAST_API_KEY`, or a Kaggle credentials
@@ -81,26 +80,60 @@ file.
 ## Run code and manage sessions
 
 ```bash
-colabctl doctor
-colabctl run train.py --gpu A100,L4,T4
-colabctl new --gpu T4 --name experiment
+colabctl run train.py --gpu A100,L4,T4 -- --epochs 3
+colabctl new --gpu T4 --name experiment --autostop 30m
 colabctl exec --session experiment --code "print(2**10)"
 colabctl sessions
 colabctl stop experiment
 ```
 
-The official CLI transport is the default. The custom transport uses the CLI name `native` and
-requires explicit opt-in:
+`run` allocates a runtime, runs the file, and releases the runtime. It can also bring the
+environment along: `--req` installs packages, `--env` sets variables, and `--upload` and
+`--download` move files or whole folders.
 
 ```bash
-export COLABCTL_ENABLE_NATIVE=1
-colabctl --transport native new --gpu T4 --name experiment
-colabctl --transport native attach experiment
+colabctl run train.py --gpu T4 --req einops --env HF_TOKEN \
+  --upload data --download outputs -- --data data --out outputs
 ```
 
-Use the custom transport for cross-process attach, streaming Jupyter output, runtime file
-transfer, interrupt, keep-alive, and detached Colab jobs. The browser transport connects through
-a logged-in Colab tab.
+Sessions are shared between terminals and programs. Variables persist from one `exec` to the
+next, and `interrupt` stops code another process started.
+
+### When no GPU is free
+
+Colab does not always have the GPU you ask for. Give a list to accept the first one available,
+and `--wait` to keep trying:
+
+```bash
+colabctl gpus                                  # what your plan may use
+colabctl new --gpu A100,L4,T4 --wait 30m
+```
+
+`colabctl doctor` checks the login, API access, plan, running sessions, and compute units, and
+says what to do about each problem.
+
+### Automatic shutdown
+
+A forgotten runtime keeps using compute units. `--autostop 30m` releases it once it has been idle
+that long, and `--max-lifetime 6h` releases it whatever it is doing. The timer runs on the
+runtime, so it works when your computer is asleep or offline. A running detached job or a file
+transfer counts as busy.
+
+```bash
+colabctl autostop experiment --idle 1h
+```
+
+### Transports
+
+| Name | What it uses | Notes |
+|---|---|---|
+| `auto` (default) | `api`, else `cli` | Existing sessions go to the transport that made them |
+| `api` | Google's official Colab API | Needs a quota project |
+| `cli` | Google's official `colab` tool | Sessions are shared with that tool |
+| `native` | The protocol the Colab website uses | Unofficial; needs `COLABCTL_ENABLE_NATIVE=1` |
+| `browser` | A logged-in Colab tab | Limited allocation and teardown |
+
+Choose one with `-t NAME` or the `COLABCTL_TRANSPORT` variable.
 
 ## Run batch jobs
 
@@ -129,16 +162,20 @@ billing guarantees.
 
 ## Detached Colab jobs
 
-The custom transport can start a supervised process on a Colab runtime and return a job ID. The
-process keeps running when the submitting shell exits or its connection drops:
+A detached job runs as its own process on a Colab runtime and returns a job ID. It keeps running
+when the submitting shell exits or its connection drops:
 
 ```bash
-export COLABCTL_ENABLE_NATIVE=1
-JOB_ID=$(colabctl --transport native job run train.py --detach --resumable --gpu T4)
-colabctl --transport native job status "$JOB_ID"
-colabctl --transport native job logs "$JOB_ID" --follow
-colabctl --transport native job result "$JOB_ID"
+JOB_ID=$(colabctl job run train.py --detach --resumable --gpu A100,L4 --wait 1h --autostop 2h)
+colabctl job status "$JOB_ID"
+colabctl job logs "$JOB_ID" --follow
+colabctl job result "$JOB_ID"
 ```
+
+The result and the end of the log are saved on your computer when a job is first seen to have
+finished, so they can be read after the runtime is gone. Look before `--autostop` runs out: if the
+runtime released itself first, nobody can tell whether the job had finished. It is then marked
+`LOST` rather than run again, and `colabctl job resume "$JOB_ID"` runs it again if you want that.
 
 `--resumable` allows a later `status` or `result` call to detect a reclaimed runtime, allocate a
 replacement, and relaunch the stored workload. The workload must write checkpoints to external
@@ -186,7 +223,7 @@ credentials and workspace access to the account and files the agent needs.
 
 | Backend | Current public status | Main caveat |
 |---|---|---|
-| Colab | Official transport and custom transport checked live | Dynamic limits; detached recovery has the constraints above |
+| Colab | Official API, `colab` tool, and custom transport checked live | Dynamic limits; detached recovery has the constraints above |
 | Modal | Checked live | Requires a Modal account and enforces a configured timeout ceiling |
 | Vertex AI | Implemented and hermetically tested | Logs remain in Cloud Logging; needs a project and staging bucket |
 | Hugging Face Jobs | Implemented and hermetically tested | Requires an HF token; live validation pending |
@@ -206,8 +243,8 @@ credentials and workspace access to the account and files the agent needs.
 
 ## Provider terms
 
-The default Colab path uses Google's official CLI. The custom transport is disabled by default
-and must be enabled explicitly. Google and other providers can change quotas, availability,
+The default Colab path uses Google's official API and tool. The custom `native` transport is
+disabled by default and must be enabled explicitly. Google and other providers can change quotas, availability,
 prices, and permitted behavior. Use your own account, avoid quota circumvention, and follow each
 provider's current terms.
 

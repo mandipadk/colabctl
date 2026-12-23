@@ -45,6 +45,9 @@ class FakeClient:
         self.last_accelerator = accelerator
         return self.assignment
 
+    async def list_kernels(self, proxy_url: str, *, proxy_token: str) -> list[dict]:
+        return [{"id": "k", "execution_state": "idle"}]
+
     async def list_assignments(self) -> list[Assignment]:
         return [self.assignment]
 
@@ -93,6 +96,8 @@ class FakeClient:
 
 
 class FakeKernel:
+    kernel_id: str | None = None
+
     def __init__(self, responder: Callable[[str], ExecutionResult] | None = None) -> None:
         self.started = False
         self.stopped = False

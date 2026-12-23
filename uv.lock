@@ -795,7 +795,10 @@ browser = [
     { name = "websockets" },
 ]
 cli = [
+    { name = "google-auth" },
+    { name = "google-auth-oauthlib" },
     { name = "google-colab-cli" },
+    { name = "jupyter-kernel-client" },
     { name = "rich" },
     { name = "typer" },
 ]
@@ -814,6 +817,9 @@ kaggle = [
     { name = "kaggle" },
 ]
 mcp = [
+    { name = "google-auth" },
+    { name = "google-auth-oauthlib" },
+    { name = "jupyter-kernel-client" },
     { name = "mcp" },
 ]
 modal = [
@@ -829,6 +835,9 @@ runpod = [
 ]
 sdk = [
     { name = "cloudpickle" },
+    { name = "google-auth" },
+    { name = "google-auth-oauthlib" },
+    { name = "jupyter-kernel-client" },
 ]
 secrets = [
     { name = "cryptography" },
@@ -863,20 +872,29 @@ requires-dist = [
     { name = "google-api-python-client", marker = "extra == 'all'", specifier = ">=2.0" },
     { name = "google-api-python-client", marker = "extra == 'drive'", specifier = ">=2.0" },
     { name = "google-auth", marker = "extra == 'all'", specifier = ">=2.49.1" },
+    { name = "google-auth", marker = "extra == 'cli'", specifier = ">=2.49.1" },
     { name = "google-auth", marker = "extra == 'drive'", specifier = ">=2.49.1" },
+    { name = "google-auth", marker = "extra == 'mcp'", specifier = ">=2.49.1" },
     { name = "google-auth", marker = "extra == 'native'", specifier = ">=2.49.1" },
+    { name = "google-auth", marker = "extra == 'sdk'", specifier = ">=2.49.1" },
     { name = "google-auth-oauthlib", marker = "extra == 'all'", specifier = ">=1.3.0" },
+    { name = "google-auth-oauthlib", marker = "extra == 'cli'", specifier = ">=1.3.0" },
+    { name = "google-auth-oauthlib", marker = "extra == 'mcp'", specifier = ">=1.3.0" },
     { name = "google-auth-oauthlib", marker = "extra == 'native'", specifier = ">=1.3.0" },
+    { name = "google-auth-oauthlib", marker = "extra == 'sdk'", specifier = ">=1.3.0" },
     { name = "google-cloud-aiplatform", marker = "extra == 'all'", specifier = ">=1.60" },
     { name = "google-cloud-aiplatform", marker = "extra == 'vertex'", specifier = ">=1.60" },
-    { name = "google-colab-cli", marker = "extra == 'all'", specifier = ">=0.6" },
-    { name = "google-colab-cli", marker = "extra == 'cli'", specifier = ">=0.6" },
+    { name = "google-colab-cli", marker = "extra == 'all'", specifier = ">=0.8" },
+    { name = "google-colab-cli", marker = "extra == 'cli'", specifier = ">=0.8" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "huggingface-hub", marker = "extra == 'all'", specifier = ">=0.34" },
     { name = "huggingface-hub", marker = "extra == 'hf'", specifier = ">=0.34" },
     { name = "ipykernel", marker = "extra == 'integration'", specifier = ">=6" },
-    { name = "jupyter-kernel-client", marker = "extra == 'all'", specifier = ">=0.9.0" },
-    { name = "jupyter-kernel-client", marker = "extra == 'native'", specifier = ">=0.9.0" },
+    { name = "jupyter-kernel-client", marker = "extra == 'all'", specifier = ">=0.9.0,<1" },
+    { name = "jupyter-kernel-client", marker = "extra == 'cli'", specifier = ">=0.9.0,<1" },
+    { name = "jupyter-kernel-client", marker = "extra == 'mcp'", specifier = ">=0.9.0,<1" },
+    { name = "jupyter-kernel-client", marker = "extra == 'native'", specifier = ">=0.9.0,<1" },
+    { name = "jupyter-kernel-client", marker = "extra == 'sdk'", specifier = ">=0.9.0,<1" },
     { name = "jupyter-server", marker = "extra == 'integration'", specifier = ">=2" },
     { name = "kaggle", marker = "extra == 'all'", specifier = ">=1.6" },
     { name = "kaggle", marker = "extra == 'kaggle'", specifier = ">=1.6" },
@@ -1616,7 +1634,7 @@ wheels = [
 
 [[package]]
 name = "google-colab-cli"
-version = "0.6.0"
+version = "0.8.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -1625,6 +1643,7 @@ dependencies = [
     { name = "google-auth-oauthlib" },
     { name = "html2text" },
     { name = "jupyter-kernel-client" },
+    { name = "keyring" },
     { name = "nbformat" },
     { name = "packaging" },
     { name = "prompt-toolkit" },
@@ -1636,9 +1655,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websocket-client" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/01/c2/3bcd37fa78a7d6770fad038ef3de0a761785ca63a738c208a20d7e639f49/google_colab_cli-0.6.0.tar.gz", hash = "sha256:98adc2e200df421a0cdbb4d85bc705ed4e5d8c16892b584992ddfeac74625aca", size = 1159687, upload-time = "2026-06-16T18:54:50.386Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/14/bd/254c05d73a91b85cb181d8b7e22f2a9ff1f4948cfe3444dbec9fd57120ed/google_colab_cli-0.8.1.tar.gz", hash = "sha256:1b18f3e2de60822bada959aebdf4bf576fad5afb2c6cb52f892494632a69bba6", size = 1269583, upload-time = "2026-12-05T01:30:24.32Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f0/c1/86a6ecbce96a1889bd7743664095a7af8e67b6a095596b5f4fdba8c41a4b/google_colab_cli-0.6.0-py3-none-any.whl", hash = "sha256:46d1aa45811d1ceea82e009e4c7bcd2bdf8dd2ab5c4238c7ccb83e6a52e1f75b", size = 74614, upload-time = "2026-06-16T18:54:48.939Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/d2/0dbeb2f3951169c85f22746c886fc500aab012d3cde71333a96457addbf1/google_colab_cli-0.8.1-py3-none-any.whl", hash = "sha256:ea7cb8a6a2ec33ac02394dc7be8acd11ca1f31444e1fa529813e8298a1d0b29e", size = 95521, upload-time = "2026-12-05T01:30:23.116Z" },
 ]
 
 [[package]]

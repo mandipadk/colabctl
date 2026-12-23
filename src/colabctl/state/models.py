@@ -67,6 +67,10 @@ class StoredSession(BaseModel):
     #: Wall-clock expiry of the proxy token (derived from ``tokenExpiresInSeconds``).
     proxy_token_expires_at: datetime | None = None
 
+    #: The session's kernel. Reconnecting to it from another process keeps its variables, and
+    #: lets ``interrupt`` stop code that a different process started.
+    kernel_id: str | None = None
+
     accelerator: Accelerator = Accelerator.NONE
     variant: Variant = Variant.DEFAULT
     machine_shape: MachineShape = MachineShape.STANDARD
@@ -125,6 +129,12 @@ class StoredJob(BaseModel):
     state: JobState = JobState.PENDING
 
     accelerator: Accelerator = Accelerator.NONE
+    #: The rest of the allocation request, so an auto-resume asks for the same thing.
+    fallback_accelerators: list[Accelerator] = Field(default_factory=list)
+    wait: int | None = None
+    high_mem: bool = False
+    idle_timeout: int | None = None
+    max_lifetime: int | None = None
     requirements: list[str] = Field(default_factory=list)
     #: Inline code to (re)launch on the runtime; needed to relaunch after reclamation.
     code: str | None = None
@@ -136,6 +146,8 @@ class StoredJob(BaseModel):
     #: caller's non-secret env only — tracking creds are RE-RESOLVED from the secret store on
     #: each launch/resume, never persisted here.
     env: dict[str, str] = {}
+    #: Names re-read from the local environment on each launch; their values are not stored.
+    env_passthrough: list[str] = Field(default_factory=list)
     #: Experiment tracker ("wandb"/"mlflow") — re-applied on auto-resume.
     track: str | None = None
 
@@ -145,6 +157,8 @@ class StoredJob(BaseModel):
     #: Byte offset into ``log.txt`` already consumed — lets ``--follow`` resume exactly.
     log_offset: int = 0
     exit_code: int | None = None
+    #: When a poll last found it running; tells a reclaimed runtime from one that released itself.
+    last_running_at: datetime | None = None
     #: How many runtimes this job has run on (incremented on each auto-resume).
     incarnations: int = 1
     #: Hard ceiling on incarnations — auto-resume refuses to re-allocate past this, so a
@@ -156,6 +170,10 @@ class StoredJob(BaseModel):
     #: silently reset the log view to zero. ``logs``/``result`` prepend this to the current
     #: incarnation's live log; the current runtime's log is always read live from the VM.
     archived_log: str = ""
+    #: The complete log, saved once the job has finished so that it outlives the runtime.
+    final_log: str | None = None
+    #: Size in bytes of the last run's log when it was saved; ``final_log`` may keep only its end.
+    final_log_end: int | None = None
 
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)

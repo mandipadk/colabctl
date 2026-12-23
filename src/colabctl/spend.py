@@ -19,7 +19,7 @@ def spend_report(
 ) -> tuple[list[str], list[str]]:
     """Return ``(blockers, warnings)`` for allocating one of ``accelerators`` given ``ccu``.
 
-    Blocker: a non-positive compute-unit balance (allocation will fail / strand the user).
+    Blocker: a non-positive compute-unit balance when everything requested costs units.
     Warnings: a short runway at the current burn rate, or none of the requested GPUs being
     in the entitled set (the allocation ladder / backend still arbitrates actual
     entitlement, so this is informational, not fatal).
@@ -28,11 +28,16 @@ def spend_report(
     warnings: list[str] = []
     if ccu is None:
         return blockers, warnings
+    accelerators = list(accelerators)
 
     if ccu.current_balance is not None and ccu.current_balance <= 0:
-        blockers.append(
-            f"compute-unit balance is {ccu.current_balance:.2f} — allocation will likely fail"
-        )
+        # Colab lends CPU and T4 runtimes free of charge when it can; the rest need units.
+        free = any(a in (Accelerator.NONE, Accelerator.T4) for a in accelerators)
+        text = f"compute-unit balance is {ccu.current_balance:.2f}"
+        if free:
+            warnings.append(f"{text} — only free-of-charge CPU or T4 runtimes can be had")
+        else:
+            blockers.append(f"{text} — allocation will likely fail")
     if ccu.runway_hours is not None and ccu.runway_hours < 1.0:
         rate = ccu.consumption_rate_hourly or 0.0
         warnings.append(

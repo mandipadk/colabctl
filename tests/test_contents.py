@@ -181,3 +181,27 @@ async def test_download_reports_progress(tmp_path: Path) -> None:
         PROXY, "tok", "content/r.bin", dest, on_progress=lambda d, t: seen.append((d, t))
     )
     assert seen[-1] == (250, 250)
+
+
+async def test_a_long_transfer_uses_the_pass_that_is_current(tmp_path: Path) -> None:
+    """Passes last an hour; each request must ask for one instead of keeping the first."""
+    server = FakeContentsServer()
+    used: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        used.append(request.headers["X-Colab-Runtime-Proxy-Token"])
+        return server.handler(request)
+
+    count = iter(range(1000))
+
+    async def renew() -> tuple[str, str]:
+        return PROXY, f"pass-{next(count)}"
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    transfer = ContentsTransfer(ColabBackendClient(http), chunk_size=4)
+    src, dest = tmp_path / "a", tmp_path / "b"
+    src.write_bytes(b"0123456789")
+    await transfer.upload(PROXY, "old", src, "content/a", renew=renew)
+    await transfer.download(PROXY, "old", "content/a", dest, renew=renew)
+    assert dest.read_bytes() == b"0123456789"
+    assert "old" not in used and len(set(used)) == len(used)

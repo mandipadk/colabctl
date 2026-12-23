@@ -28,8 +28,9 @@ Requires Python 3.12+ (the bundled google-colab-cli's floor).
 
 ## Architecture (where things live)
 
-- `transport/` — **interactive** runtimes (allocate a warm GPU, run cells). `cli` (drives
-  Google's `colab` binary, the default), `native` (custom `/tun/m/*`, opt-in via
+- `transport/` — **interactive** runtimes (allocate a warm GPU, run cells). `auto` (the default:
+  `api`, else `cli`), `api` (Google's official Colab API), `cli` (drives Google's `colab`
+  binary), `native` (custom `/tun/m/*`, opt-in via
   `COLABCTL_ENABLE_NATIVE=1`), `browser`. A `TransportAdapter`.
 - `backends/` — **batch jobs** (submit → poll → result) across providers. `Backend` +
   `BackendRouter` (capability routing, infra-error failover, cheapest-first cost routing).

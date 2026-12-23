@@ -2,7 +2,7 @@
 
 Keeps backend wiring in one place so ``colabctl job run --backend modal`` and the
 MCP ``run_job`` tool construct backends identically. The Colab backend is built over
-the chosen transport (cli/native); Modal/Vertex read their own env/config.
+the chosen transport; Modal/Vertex read their own env/config.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ BACKEND_NAMES: tuple[str, ...] = ("colab", "modal", "vertex", "hf", "kaggle", "r
 def build_backend(
     name: str,
     *,
-    transport_name: str = "cli",
+    transport_name: str | None = None,
     auth_mode: str = "adc",
     colab_bin: str = "colab",
 ) -> Backend:
@@ -60,7 +60,7 @@ def build_backend(
 def build_router(
     names: list[str] | None = None,
     *,
-    transport_name: str = "cli",
+    transport_name: str | None = None,
     auth_mode: str = "adc",
     colab_bin: str = "colab",
 ) -> BackendRouter:

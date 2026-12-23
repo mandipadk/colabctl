@@ -99,3 +99,10 @@ async def test_interrupt_runtime():
     msg = await tools.interrupt_runtime("j")
     assert msg == "interrupted j"
     assert t.interrupts == ["j"]
+
+
+def test_missing_output_is_reported():
+    from colabctl.mcp_server import _result_dict
+    from colabctl.models import ExecutionResult
+
+    assert _result_dict(ExecutionResult(status="ok", output_gap=True))["output_incomplete"] is True

@@ -42,35 +42,34 @@ https://www.googleapis.com/auth/colaboratory,\
 https://www.googleapis.com/auth/drive.file
 ```
 
-Runtime-direct Drive operations need a quota project with the Drive API enabled:
+The official Colab API needs a quota project with the Colab API enabled. Add the Drive API for
+runtime-direct Drive operations:
 
 ```bash
-gcloud services enable drive.googleapis.com --project=YOUR_PROJECT
+gcloud services enable colaboratory.googleapis.com drive.googleapis.com --project=YOUR_PROJECT
 gcloud auth application-default set-quota-project YOUR_PROJECT
 ```
 
+If `set-quota-project` is refused because of a different project, gcloud is sending its own
+setting with the request. Clear it with `gcloud config unset billing/quota_project`. On a machine
+without gcloud, set `GOOGLE_CLOUD_QUOTA_PROJECT`.
+
 ## Custom Colab transport
 
-The custom transport uses the CLI name `native` and is disabled by default. Enable it for the
-process that runs colabctl:
+`native` speaks the protocol of the Colab website. It needs no quota project, and is disabled by
+default because that protocol is not a public interface and can change without notice:
 
 ```bash
 export COLABCTL_ENABLE_NATIVE=1
-colabctl --transport native doctor
+colabctl --transport native new --gpu T4
 ```
-
-It supports headless keep-alive through the Colab tunnel endpoint, cross-process attach,
-interrupt, runtime file transfer, and detached jobs. Provider protocol changes can break this
-transport even when the official CLI continues to work, so keep colabctl current and check the
-exact workflow after an update before unattended use.
 
 ## Detached jobs
 
 ```bash
-export COLABCTL_ENABLE_NATIVE=1
-JOB_ID=$(colabctl --transport native job run train.py --detach --resumable --gpu T4)
-colabctl --transport native job logs "$JOB_ID" --follow
-colabctl --transport native job result "$JOB_ID"
+JOB_ID=$(colabctl job run train.py --detach --resumable --gpu A100,L4,T4 --autostop 2h)
+colabctl job logs "$JOB_ID" --follow
+colabctl job result "$JOB_ID"
 ```
 
 The supervised process remains on the runtime after the submitting shell exits. A later
@@ -82,8 +81,11 @@ Drive or another durable location and restore it when the new process starts. co
 yet run that restore step for arbitrary application code, and recovery does not run while every
 controller process is offline.
 
-Runtime-local logs can disappear with a reclaimed runtime. Treat external experiment tracking,
-object storage, or application logs as the durable record for long jobs.
+When a job is first seen to have finished, its result and the last million characters of its log
+are saved locally. Until then the log exists only on the runtime and can be lost with it. If
+`--autostop` released the runtime before that, the job is marked `LOST` instead of being run
+again, because it may have finished; `colabctl job resume` runs it again. Treat external
+experiment tracking, object storage, or application logs as the durable record for long jobs.
 
 ## Lifecycle manager
 
@@ -137,13 +139,18 @@ colabctl sessions
 colabctl job list
 ```
 
-Use `colabctl gc` to compare local session records with live Colab assignments. Add
-`--release-orphans` only when you intend to release provider resources that have no active local
-record.
+`doctor` contacts Google and names the cause of most problems. `--offline` limits it to local
+checks.
+
+`colabctl gc` removes records of runtimes that are gone and lists runtimes it does not know.
+Those may be leaks, but also notebooks open in a browser or work from another machine, so
+`--release-orphans` asks before it stops them. Runtimes made by the `colab` tool on the same
+machine are recognized and left alone.
 
 ## Spend controls
 
 - Set a timeout for paid providers.
+- Use `--autostop` or `--max-lifetime` for Colab runtimes you leave running.
 - Treat `--max-price`, `--budget`, `colabctl cost`, and `colabctl spend` as catalog and ledger
   estimates.
 - Persist outputs before result collection tears down an ephemeral pod or sandbox.
@@ -151,6 +158,6 @@ record.
 
 ## Provider terms
 
-Use the official Colab CLI transport by default. Do not share or resell provider access, rotate
+Use the default Colab transport, which stays on Google's official API and tool. Do not share or resell provider access, rotate
 accounts to evade limits, or automate behavior that violates a provider's current terms. Quotas,
 prices, capacity, and acceptable-use rules can change independently of colabctl.

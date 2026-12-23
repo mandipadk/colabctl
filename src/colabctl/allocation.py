@@ -19,11 +19,19 @@ and backoff policy.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import random
+import time
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
-from colabctl.errors import AllocationError
+from colabctl.errors import (
+    AcceleratorUnavailableError,
+    AllocationError,
+    CapacityUnavailableError,
+)
+from colabctl.models import RuntimeSpec, SessionInfo
 from colabctl.observability import get_logger
+from colabctl.transport.base import TransportAdapter
 
 _log = get_logger("allocation")
 
@@ -121,10 +129,80 @@ class AllocationGate:
             await self.sleep(delay)
 
 
+#: Pause between rounds while waiting for a machine: patient, because capacity frees up over
+#: minutes and hammering the allocator does not help.
+WAIT_FIRST_PAUSE_S = 30.0
+WAIT_MAX_PAUSE_S = 120.0
+
+
+def _join(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+
+
+async def allocate_first(
+    transport: TransportAdapter,
+    specs: Sequence[RuntimeSpec],
+    *,
+    wait: float | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    sleep: Callable[[float], Awaitable[None]] = _default_sleep,
+    clock: Callable[[], float] = time.monotonic,
+    jitter: Callable[[], float] = lambda: random.uniform(0.85, 1.15),
+) -> SessionInfo:
+    """Allocate the first of ``specs`` that can be had, in order of preference.
+
+    * *Not free right now* moves on to the next choice. If every choice is out and ``wait``
+      (seconds) is set, the whole list is retried until something frees up or time runs out.
+    * *Not available to this account* drops that choice for good.
+    * Anything else, such as already running as many sessions as allowed, is raised at once:
+      neither another accelerator nor waiting would change it.
+    """
+    say = on_progress or (lambda message: None)
+    remaining = list(specs)
+    if not remaining:
+        raise AllocationError("No runtime was requested.")
+    ineligible: AcceleratorUnavailableError | None = None
+    started, pause = clock(), WAIT_FIRST_PAUSE_S
+    while True:
+        busy: CapacityUnavailableError | None = None
+        for spec in list(remaining):
+            try:
+                return await transport.allocate(spec)
+            except AcceleratorUnavailableError as exc:
+                ineligible = exc
+                remaining.remove(spec)
+                if remaining:
+                    say(f"{spec.accelerator.label} is not available to this account; skipping it")
+            except CapacityUnavailableError as exc:
+                busy = exc
+                if spec is not remaining[-1]:
+                    say(f"no {spec.accelerator.label} is free; trying the next choice")
+        if busy is None:
+            assert ineligible is not None  # every choice was dropped
+            raise ineligible
+        names = _join([spec.accelerator.label for spec in remaining])
+        waited = clock() - started
+        if wait is None or waited >= wait:
+            after = f" after waiting {waited / 60:.0f} min" if wait else ""
+            if len(remaining) == 1 and not after:
+                raise busy
+            raise CapacityUnavailableError(
+                f"No {names} runtime became free{after}. Last answer: {busy}"
+                if after
+                else f"No {names} runtime is free right now. Last answer: {busy}",
+                accelerator=remaining[0].accelerator.value,
+            ) from busy
+        delay = min(pause * jitter(), max(1.0, wait - waited))
+        say(f"no {names} is free yet; checking again in {delay:.0f}s")
+        await sleep(delay)
+        pause = min(WAIT_MAX_PAUSE_S, pause * 1.5)
+
+
 __all__ = [
     "DEFAULT_BACKOFF_BASE",
     "DEFAULT_BACKOFF_MAX",
     "DEFAULT_MAX_ATTEMPTS",
     "AllocationGate",
+    "allocate_first",
     "backoff_delay",
 ]

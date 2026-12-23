@@ -6,9 +6,12 @@ consideration.
 
 ## Available now
 
-- Interactive Colab allocation and execution through Google's official CLI.
-- An opt-in custom Colab transport with streaming Jupyter execution, cross-process attach,
-  keep-alive, interrupt, file transfer, and runtime reconciliation.
+- Interactive Colab allocation and execution through Google's official API, with a fallback to
+  Google's official CLI.
+- Streaming Jupyter execution, sessions shared between processes, interrupt, file and folder
+  transfer, and runtime reconciliation.
+- Accelerator ladders, waiting for a free machine, and runtimes that release themselves when idle.
+- An opt-in custom Colab transport with the same features.
 - A browser transport that works through a logged-in Colab tab.
 - Python SDK, CLI, MCP server, notebook execution, and `@remote`.
 - A common batch-job interface for Colab, Modal, Vertex AI, Hugging Face Jobs, Kaggle, RunPod,
@@ -24,15 +27,16 @@ consideration.
 
 | Transport | Default | Evidence | Current limitations |
 |---|---:|---|---|
-| Official CLI (`cli`) | Yes | Checked against Colab Pro | Depends on the installed official CLI output contract; some custom features are unavailable |
-| Custom (`native`) | No | Allocation, execution, transfer, keep-alive, attach, and teardown checked live | Requires `COLABCTL_ENABLE_NATIVE=1`; provider protocol changes can require an update |
+| Official API (`api`) | Yes | Allocation, execution, transfer, sharing, interrupt, detached jobs, and teardown checked live on Colab Pro | Needs a Google Cloud quota project; the API is in beta |
+| Official CLI (`cli`) | When `api` is not set up | Allocation, execution, transfer, sharing, and teardown checked live on Colab Pro | Depends on the installed tool's output; no interrupt; detached jobs not yet checked live |
+| Custom (`native`) | No | Allocation, execution, transfer, keep-alive, attach, automatic release, and teardown checked live | Requires `COLABCTL_ENABLE_NATIVE=1`; provider protocol changes can require an update |
 | Browser (`browser`) | No | Colab MCP protocol captured and covered by tests | Needs a logged-in browser tab; allocation and teardown support are limited |
 
 ## Batch backends
 
 | Backend | Implementation status | Live evidence | Main limitation |
 |---|---|---|---|
-| Colab | Implemented and tested | Official and custom transports checked live | Dynamic capacity and usage limits |
+| Colab | Implemented and tested | Official API and custom transport checked live | Dynamic capacity and usage limits |
 | Modal | Implemented and tested | CPU and T4 runs checked live | Provider account required; state is process-local in the current adapter |
 | Vertex AI | Implemented and tested | Pending | Logs remain in Cloud Logging; project and staging bucket required |
 | Hugging Face Jobs | Implemented and tested | Pending | Provider token required |
@@ -59,6 +63,10 @@ part of CI because CI never uses credentials, network access, or paid compute.
   differ.
 - Backend semantics vary. Some providers do not expose streaming logs, cancellation, exit codes,
   or durable artifacts through their current APIs.
+- Colab gives one answer whether no machine is free or an account has started too many in a short
+  time, so colabctl cannot always say which it was.
+- If a connection drops while code prints, the code continues but a few lines of its output can
+  be missing. colabctl says when that may have happened.
 - The browser transport needs an authenticated tab and cannot provide the same headless
   lifecycle controls as the CLI or custom transports.
 
@@ -70,8 +78,7 @@ compatibility are reviewed:
 - stronger detached-job checkpoint, log, artifact, and cleanup integrity;
 - recovery that does not depend on a later client poll;
 - one conformance suite for backend failure, cancellation, timeout, and result semantics;
-- machine-readable health, status, and error output;
-- stricter official CLI compatibility checks;
+- machine-readable error output;
 - repeated live validation with dated evidence for every advertised backend.
 
 The list does not set a release schedule. Each item needs an issue or pull request with

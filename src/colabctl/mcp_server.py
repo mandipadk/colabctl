@@ -21,18 +21,25 @@ from typing import TYPE_CHECKING, Any
 from colabctl.backends.base import Backend, JobSpec, JobState
 from colabctl.backends.factory import BACKEND_NAMES, build_backend, build_router
 from colabctl.backends.router import BackendRouter
-from colabctl.errors import ColabctlError, ConfigurationError
-from colabctl.models import Accelerator, ExecutionResult, SessionInfo
-from colabctl.sdk.client import ColabClient
+from colabctl.errors import ColabctlError
+from colabctl.models import Accelerator, CcuInfo, ExecutionResult, SessionInfo
+from colabctl.observability import show_warnings
+from colabctl.sdk.client import ColabClient, _resolve_ladder
 
 if TYPE_CHECKING:
     from colabctl.jobs.backend import DetachedColabBackend
 
 SERVER_INSTRUCTIONS = (
     "Drive Google Colab: allocate GPU runtimes, run code, move files. "
-    "Allocate once, reuse the returned session name across run_code calls, and "
-    "stop_runtime when done. Runtimes are ephemeral — persist important artifacts "
-    "with download_file. Prefer T4 for cheap work; A100/H100 may be unavailable. "
+    "Allocate once, reuse the returned session name across run_code calls (variables persist), "
+    "and stop_runtime when done. Runtimes are ephemeral — persist important artifacts "
+    "with download_file. Prefer T4 for cheap work. "
+    "Bigger GPUs are often out of stock even when the plan allows them (code "
+    "CAPACITY_UNAVAILABLE): pass a ladder such as gpu='A100,L4,T4' to accept alternatives, or "
+    "wait_minutes to keep trying. ACCELERATOR_UNAVAILABLE means the plan does not include it, so "
+    "waiting is pointless; check_account shows what it does include. TOO_MANY_ASSIGNMENTS "
+    "means other runtimes are using up the limit: list_runtimes, and ask before stopping one "
+    "you did not create. Pass autostop_minutes so a forgotten runtime releases itself. "
     "For long-running work, prefer the detached job tools — they follow the MCP Tasks "
     "model: submit_job returns a taskId (= the job id) with a status "
     "(working/completed/failed/cancelled); poll job_status until status is terminal, then "
@@ -51,6 +58,7 @@ _TASK_STATUS: dict[JobState, str] = {
     JobState.FAILED: "failed",
     JobState.CANCELLED: "cancelled",
     JobState.UNKNOWN: "working",
+    JobState.LOST: "failed",
 }
 
 
@@ -60,14 +68,15 @@ def _task_fields(job_id: str, state: JobState) -> dict[str, str]:
 
 
 async def health_check() -> dict[str, Any]:
-    """colabctl preflight health (auth, colab binary, backends, state, agent skill).
+    """Why won't a runtime or job start? Checks the login, Colab API access, the GPUs the plan
+    includes, the compute-unit balance, running sessions and local setup.
 
-    Call this when a runtime/job won't start to find out why (e.g. missing credentials or the
-    google-colab-cli binary) before retrying. Each check has a status (ok/warn/fail) + a fix.
+    Call this before retrying something that failed to start. Each check has a status
+    (ok/warn/fail) and, if not ok, a fix.
     """
-    from colabctl.doctor import overall_status, run_checks
+    from colabctl.doctor import overall_status, run_checks, run_live_checks
 
-    checks = run_checks()
+    checks = await run_live_checks() + run_checks()
     return {"status": overall_status(checks), "checks": [c.to_dict() for c in checks]}
 
 
@@ -90,14 +99,11 @@ def _coded(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
 
 
 def _session_dict(info: SessionInfo) -> dict[str, Any]:
-    return {
-        "name": info.name,
-        "endpoint": info.endpoint,
-        "accelerator": info.accelerator.value,
-        "hardware": info.hardware_label,
-        "variant": info.variant.value,
-        "status": info.status.value,
-    }
+    return info.summary()
+
+
+def _minutes(value: float | None) -> int | None:
+    return int(value * 60) if value is not None else None
 
 
 def _result_dict(result: ExecutionResult) -> dict[str, Any]:
@@ -108,6 +114,7 @@ def _result_dict(result: ExecutionResult) -> dict[str, Any]:
         "text": result.text,
         "stdout": result.stdout,
         "stderr": result.stderr,
+        "output_incomplete": result.output_gap,
         "error": (
             {"ename": err.ename, "evalue": err.evalue, "traceback": err.traceback}
             if err is not None
@@ -122,13 +129,52 @@ class ColabTools:
     def __init__(self, client: ColabClient) -> None:
         self._client = client
 
-    async def allocate_runtime(self, gpu: str = "T4", name: str | None = None) -> dict[str, Any]:
-        """Allocate a Colab runtime (kept running) and return its session info."""
-        session = await self._client.allocate(gpu=gpu, name=name, keep=True)
-        info = await session.status() or session.info
+    async def allocate_runtime(
+        self,
+        gpu: str = "T4",
+        name: str | None = None,
+        wait_minutes: float | None = None,
+        high_memory: bool = False,
+        autostop_minutes: float | None = None,
+        max_lifetime_minutes: float | None = None,
+    ) -> dict[str, Any]:
+        """Allocate a Colab runtime (kept running) and return its session info.
+
+        ``gpu`` is an accelerator, "cpu", or a ladder like "A100,L4,T4" to accept the first one
+        in stock. ``wait_minutes`` keeps trying if none is (the call blocks meanwhile).
+        ``autostop_minutes`` releases the runtime once idle that long; recommended.
+        """
+        session = await self._client.allocate(
+            gpu=gpu,
+            name=name,
+            keep=True,
+            wait=_minutes(wait_minutes),
+            high_mem=high_memory,
+            idle_timeout=_minutes(autostop_minutes),
+            max_lifetime=_minutes(max_lifetime_minutes),
+        )
+        info = session.info or await session.status()
         if info is None:
             return {"name": session.name, "status": "READY"}
         return _session_dict(info)
+
+    async def check_account(self) -> dict[str, Any]:
+        """The Colab plan, the accelerators it includes, and the compute-unit balance."""
+        transport: Any = self._client.transport
+        out: dict[str, Any] = {}
+        if hasattr(transport, "runtime_specs"):
+            specs = await transport.runtime_specs()
+            out["plan"] = await transport.subscription()
+            out["allowed"] = sorted({s.accelerator.label for s in specs if s.eligible})
+            out["not_allowed"] = sorted(
+                {s.accelerator.label for s in specs if not s.eligible} - set(out["allowed"])
+            )
+        ccu = CcuInfo.from_raw(await self._client.quota())
+        if ccu is not None:
+            out["compute_units"] = ccu.current_balance
+            out["units_per_hour"] = ccu.consumption_rate_hourly
+            out["hours_left"] = ccu.runway_hours
+        return out
 
     async def run_code(
         self, session: str, code: str, timeout: float | None = None
@@ -146,11 +192,10 @@ class ColabTools:
         For long-running work prefer ``submit_job`` (durable, survives disconnects); for several
         runs on one GPU, ``allocate_runtime`` once and reuse ``run_code``.
         """
-        session = await self._client.allocate(gpu=gpu, keep=False)
-        try:
+        # Leaving the block releases the runtime, and a failure to release cannot hide the
+        # error that came first.
+        async with await self._client.allocate(gpu=gpu, keep=False) as session:
             return _result_dict(await session.run(code, timeout=timeout))
-        finally:
-            await session.stop()  # always release the one-shot runtime
 
     async def run_file(
         self, path: str, gpu: str = "T4", timeout: float | None = None
@@ -170,19 +215,32 @@ class ColabTools:
         return _session_dict(info) if info is not None else None
 
     async def upload_file(self, session: str, local_path: str, remote_path: str) -> str:
-        """Upload a local file to the runtime."""
+        """Upload a local file or whole folder to the runtime."""
         await self._client.attach(session).upload(local_path, remote_path)
         return f"uploaded {local_path} -> {remote_path}"
 
-    async def download_file(self, session: str, remote_path: str, local_path: str) -> str:
-        """Download a file from the runtime to the local machine."""
-        await self._client.attach(session).download(remote_path, local_path)
+    async def download_file(
+        self, session: str, remote_path: str, local_path: str, folder: bool = False
+    ) -> str:
+        """Download a file (or, with ``folder``, a whole folder) from the runtime."""
+        await self._client.attach(session).download(remote_path, local_path, recursive=folder)
         return f"downloaded {remote_path} -> {local_path}"
 
     async def interrupt_runtime(self, session: str) -> str:
-        """Interrupt the running cell on a runtime without killing it (native transport)."""
+        """Interrupt whatever a runtime is running, keeping the runtime and its variables."""
         await self._client.attach(session).interrupt()
         return f"interrupted {session}"
+
+    async def set_autostop(
+        self,
+        session: str,
+        idle_minutes: float | None = None,
+        max_lifetime_minutes: float | None = None,
+    ) -> str:
+        """Have a runtime release itself when idle or too old; with neither, cancel that."""
+        idle, lifetime = _minutes(idle_minutes), _minutes(max_lifetime_minutes)
+        await self._client.attach(session).autostop(idle=idle, max_lifetime=lifetime)
+        return f"autostop {'set' if idle or lifetime else 'cancelled'} for {session}"
 
     async def stop_runtime(self, session: str) -> str:
         """Stop a runtime and release it."""
@@ -191,12 +249,7 @@ class ColabTools:
 
 
 def _accelerator(gpu: str) -> Accelerator:
-    if gpu.lower() == "none":
-        return Accelerator.NONE
-    try:
-        return Accelerator(gpu.upper())
-    except ValueError as exc:
-        raise ConfigurationError(f"Unknown accelerator {gpu!r}.") from exc
+    return _resolve_ladder(gpu, None, default=Accelerator.T4)[0]
 
 
 class JobTools:
@@ -311,7 +364,7 @@ def _default_detached_backend() -> DetachedColabBackend:
 
 
 class DetachedJobTools:
-    """Durable detached-job MCP tools (submit → poll → collect, native Colab)."""
+    """Durable detached-job MCP tools (submit → poll → collect, Colab)."""
 
     def __init__(
         self, backend_factory: Callable[[], DetachedColabBackend] = _default_detached_backend
@@ -332,15 +385,27 @@ class DetachedJobTools:
         timeout: int | None = None,
         resumable: bool = False,
         track: str | None = None,
+        wait_minutes: float | None = None,
+        high_memory: bool = False,
+        autostop_minutes: float | None = 120,
     ) -> dict[str, Any]:
-        """Submit a durable detached Colab job; returns its id immediately (does not block).
+        """Submit a durable detached Colab job; returns its id once the job has started.
+
+        ``gpu`` may be a ladder ("A100,L4,T4"); ``wait_minutes`` keeps trying if none is in
+        stock. The runtime releases itself ``autostop_minutes`` after the job ends. Collect the
+        result and any files before then, or the job ends up as LOST; pass null to leave it on.
 
         ``track="wandb"|"mlflow"`` enables experiment tracking (creds from the secret store; the
         run is tagged with the job id and its URL is captured into the audit ledger).
         """
+        ladder = _resolve_ladder(gpu, None, default=Accelerator.T4)
         spec = JobSpec(
             code=code,
-            accelerator=_accelerator(gpu),
+            accelerator=ladder[0],
+            fallback_accelerators=ladder[1:],
+            wait=_minutes(wait_minutes),
+            high_mem=high_memory,
+            idle_timeout=_minutes(autostop_minutes),
             requirements=requirements or [],
             timeout=timeout,
             resumable=resumable,
@@ -395,7 +460,7 @@ class DetachedJobTools:
 def build_server(
     client: ColabClient | None = None,
     *,
-    transport: str = "cli",
+    transport: str | None = None,
     server_name: str = "colabctl",
     backend_factory: Callable[[str], Backend] = build_backend,
     detached_backend_factory: Callable[[], DetachedColabBackend] = _default_detached_backend,
@@ -416,6 +481,7 @@ def build_server(
     # Interactive Colab session tools (+ one-shot allocate→run→teardown tools).
     _register(
         tools.allocate_runtime,
+        tools.check_account,
         tools.run_code,
         tools.run_once,
         tools.run_file,
@@ -424,6 +490,7 @@ def build_server(
         tools.upload_file,
         tools.download_file,
         tools.interrupt_runtime,
+        tools.set_autostop,
         tools.stop_runtime,
     )
     # Batch-job tools across backends.
@@ -443,6 +510,7 @@ def build_server(
 
 def main() -> None:
     """Console-script entry point: run the MCP server over stdio."""
+    show_warnings()  # on stderr, which MCP clients keep as the server's log
     build_server().run()
 
 

@@ -194,10 +194,12 @@ async def _run_remote(
     kwargs: dict[str, Any],
     *,
     gpu: str,
-    transport: str,
+    transport: str | None,
     keep: bool,
     client: ColabClient | None,
     timeout: float | None,
+    wait: float | None = None,
+    high_mem: bool = False,
     requirements: list[str] | None = None,
     env: dict[str, str] | None = None,
     track: str | None = None,
@@ -228,7 +230,7 @@ async def _run_remote(
         reqs += requirements_for(track)
         preamble, postamble = tracking_preamble(track), tracking_postamble(track)
     try:
-        session = await cl.allocate(gpu=gpu, keep=keep)
+        session = await cl.allocate(gpu=gpu, keep=keep, wait=wait, high_mem=high_mem)
         async with session:
             harness = build_remote_harness(
                 encode_call(fn, args, kwargs),
@@ -260,10 +262,12 @@ def remote(
     func: Callable[P, R] | None = None,
     *,
     gpu: str = "T4",
-    transport: str = "cli",
+    transport: str | None = None,
     keep: bool = False,
     client: ColabClient | None = None,
     timeout: float | None = None,
+    wait: float | None = None,
+    high_mem: bool = False,
     requirements: list[str] | None = None,
     env: dict[str, str] | None = None,
     track: str | None = None,
@@ -276,6 +280,8 @@ def remote(
     ``requirements`` are pip-installed and ``env`` injected on the runtime before the call;
     cloudpickle is pinned to the host's version to avoid the by-value-pickle skew. The
     returned callable runs synchronously by default; call ``.aio(...)`` for the awaitable form.
+    ``gpu`` may be a ladder (``"A100,L4,T4"``), and ``wait`` keeps trying for that many seconds
+    when all of it is out of stock.
 
     ``track="wandb"`` or ``"mlflow"`` turns on experiment tracking: creds are pulled from the
     secret store and injected as env (never baked into code), the library is installed +
@@ -296,6 +302,8 @@ def remote(
                     keep=keep,
                     client=client,
                     timeout=timeout,
+                    wait=wait,
+                    high_mem=high_mem,
                     requirements=requirements,
                     env=env,
                     track=track,

@@ -41,6 +41,11 @@ jobs:
       - name: Pytest
         run: uv run pytest -q
 
+      - name: Kernel tests against a local Jupyter server
+        env:
+          COLABCTL_INTEGRATION: "1"
+        run: uv run pytest -q tests/test_integration_kernel.py
+
   build:
     name: build sdist + wheel
     runs-on: ubuntu-latest

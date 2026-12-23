@@ -1,4 +1,4 @@
-"""The `cli` transport resolves the `colab` binary (PATH → colabctl's own venv) and, when it's
+"""The `cli` transport resolves the `colab` binary (colabctl's own venv → PATH) and, when it's
 genuinely missing, raises an actionable error pointing at the fix + binary-free transports."""
 
 from __future__ import annotations
@@ -13,14 +13,15 @@ from colabctl.transport.cli import ColabCliTransport
 _ADAPTER = "colabctl.transport.cli.adapter"
 
 
-def test_resolve_bin_prefers_path(monkeypatch) -> None:
+def test_resolve_bin_uses_path_when_not_bundled(monkeypatch) -> None:
     monkeypatch.setattr(f"{_ADAPTER}.shutil.which", lambda _b: "/usr/local/bin/colab")
+    monkeypatch.setattr(f"{_ADAPTER}.sys.executable", "/no/such/python")
     assert ColabCliTransport()._resolve_bin() == "/usr/local/bin/colab"
 
 
-def test_resolve_bin_falls_back_to_colabctl_venv(monkeypatch, tmp_path: Path) -> None:
-    # Not on PATH, but co-installed next to colabctl's interpreter (the uv-tool case).
-    monkeypatch.setattr(f"{_ADAPTER}.shutil.which", lambda _b: None)
+def test_resolve_bin_prefers_the_bundled_copy(monkeypatch, tmp_path: Path) -> None:
+    # The copy beside colabctl's interpreter is the version it was tested with.
+    monkeypatch.setattr(f"{_ADAPTER}.shutil.which", lambda _b: "/usr/local/bin/colab")
     venv_bin = tmp_path / "bin"
     venv_bin.mkdir()
     (venv_bin / "colab").write_text("#!/bin/sh\n")
@@ -43,5 +44,5 @@ async def test_missing_binary_error_is_actionable() -> None:
         await t.list_sessions()
     msg = str(ei.value)
     assert "google-colab-cli" in msg  # names the real missing package
-    assert "--with google-colab-cli" in msg  # the co-install fix
-    assert "-t browser" in msg and "-t native" in msg  # binary-free alternatives
+    assert "uv tool install" in msg  # the fix
+    assert "-t browser" in msg and "-t api" in msg  # binary-free alternatives

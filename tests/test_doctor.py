@@ -61,15 +61,19 @@ def test_backends_check_lists_configured(monkeypatch) -> None:
 
 def test_cli_doctor_runs(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("COLABCTL_HOME", str(tmp_path / "h"))
-    result = runner.invoke(cli_mod.app, ["doctor"])
+    result = runner.invoke(cli_mod.app, ["doctor", "--offline"])
     assert result.exit_code == 0  # no check returns "fail" → never errors
     assert "doctor:" in result.output
     assert "auth-adc" in result.output and "colab-binary" in result.output
 
 
-async def test_mcp_health_tool():
+async def test_mcp_health_tool(monkeypatch):
+    async def live() -> list[Check]:
+        return [Check("login", "ok", "me")]
+
+    monkeypatch.setattr("colabctl.doctor.run_live_checks", live)
     from colabctl.mcp_server import health_check
 
     out = await health_check()
     assert out["status"] in ("ok", "warn", "fail")
-    assert {c["name"] for c in out["checks"]} >= {"auth-adc", "backends", "state-store"}
+    assert {c["name"] for c in out["checks"]} >= {"login", "auth-adc", "backends", "state-store"}

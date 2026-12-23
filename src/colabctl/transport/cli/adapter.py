@@ -10,15 +10,24 @@ structured-output path lives in the native transport.
 from __future__ import annotations
 
 import asyncio
+import codecs
+import os
 import shutil
 import sys
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
-from colabctl.errors import CLIError
+from colabctl.errors import (
+    CLIError,
+    ExecutionTimeoutError,
+    FileTransferError,
+    RuntimeUnavailableError,
+)
 from colabctl.models import (
     Accelerator,
     ExecutionResult,
+    MachineShape,
     RuntimeSpec,
     SessionInfo,
     StreamOutput,
@@ -28,7 +37,27 @@ from colabctl.transport.base import Capabilities, OutputCallback, TransportAdapt
 from colabctl.transport.cli import parser
 
 _DEFAULT_PROCESS_TIMEOUT = 300.0  # seconds; allocation can take a while
+#: ``colab exec`` gives up on a cell after a period of silence (30s by default, 10s before
+#: v0.6, where it cannot be changed). Long quiet work is normal, so ask for practically never.
+_NO_SILENCE_LIMIT_S = 30 * 24 * 3600
+_EXEC_TIMEOUT_SINCE = (0, 6)
+_HIGH_MEM_SINCE = (0, 8)
 _log = get_logger("transport.cli")
+
+
+class CLIMissingError(CLIError):
+    """google-colab-cli is not installed."""
+
+    code = "CLI_MISSING"
+
+
+class _ProcessTimeoutError(CLIError):
+    """The ``colab`` process outlived its time budget."""
+
+
+def _not_found(out: str, err: str) -> bool:
+    text = f"{out}\n{err}"
+    return ("not found" in text and "[colab] Session" in text) or "appears to be lost" in text
 
 
 class ColabCliTransport(TransportAdapter):
@@ -49,6 +78,7 @@ class ColabCliTransport(TransportAdapter):
         self._config_path = config_path
         self._process_timeout = process_timeout
         self._probed = False
+        self._version: tuple[int, ...] = ()
 
     # -- contract -----------------------------------------------------------
 
@@ -57,25 +87,32 @@ class ColabCliTransport(TransportAdapter):
         return Capabilities(
             name=self.name,
             interactive=True,
-            streaming_output=False,
+            streaming_output=True,
             headless=True,
             selectable_accelerator=True,
             keepalive=False,
             file_transfer=True,
             notebook_execution=True,
             caveats=[
-                "Keep-alive is unavailable under ADC (the service returns HTTP 403); "
-                "long-running sessions are reclaimed at Colab's idle timeout.",
-                "No machine-readable output; stdout is parsed against pinned "
-                f"CLI v{parser.PINNED_CLI_VERSION}.",
+                "The `colab` tool keeps its own sessions alive; there is no keep-alive to call.",
+                "No machine-readable output; stdout is parsed as printed by google-colab-cli "
+                f"{parser.OLDEST_CLI_VERSION} to {parser.PINNED_CLI_VERSION}.",
                 "Rich outputs (images, dataframes) are not structured via the CLI — "
-                "use the native transport for typed Jupyter outputs.",
+                "use the api transport for typed Jupyter outputs.",
             ],
         )
 
     async def allocate(self, spec: RuntimeSpec) -> SessionInfo:
         name = spec.name or f"cc-{uuid.uuid4().hex[:8]}"
         args = ["new", "-s", name, *self._accelerator_args(spec.accelerator)]
+        if spec.machine_shape is MachineShape.HIGH_RAM:
+            await self._ensure_probed()
+            if self._version < _HIGH_MEM_SINCE:
+                raise CLIError(
+                    "This version of google-colab-cli cannot allocate high-memory machines. "
+                    "Upgrade it to 0.8 or newer, or use `-t api`."
+                )
+            args.append("--high-mem")
         rc, out, err = await self._run(args)
         if rc != 0:
             parser.raise_for_known_errors(stdout=out, stderr=err, returncode=rc, argv=args)
@@ -117,6 +154,8 @@ class ColabCliTransport(TransportAdapter):
 
     async def status(self, name: str) -> SessionInfo | None:
         rc, out, err = await self._run(["status", "-s", name])
+        if rc != 0 and _not_found(out, err):
+            return None
         if rc != 0:
             raise CLIError(
                 f"`colab status` failed (exit {rc})",
@@ -125,11 +164,8 @@ class ColabCliTransport(TransportAdapter):
                 stdout=out,
                 stderr=err,
             )
-        sessions = parser.parse_status_output(out)
-        for s in sessions:
-            if s.name == name:
-                return s
-        return sessions[0] if sessions else None
+        # Match by name only: another session's status is worse than none.
+        return next((s for s in parser.parse_status_output(out) if s.name == name), None)
 
     async def execute(
         self,
@@ -139,39 +175,56 @@ class ColabCliTransport(TransportAdapter):
         timeout: float | None = None,
         on_output: OutputCallback | None = None,
     ) -> ExecutionResult:
-        # The CLI reads code from stdin; it prints program output to stdout
-        # intermixed with no structured framing, so we capture it as a single
-        # stdout stream. (Typed per-output results come from the native transport.)
-        rc, out, err = await self._run(["exec", "-s", name], stdin=code.encode(), timeout=timeout)
+        # The CLI reads code from stdin and prints program output with no structured framing,
+        # so it is captured as plain stdout. (Typed outputs come from the api transport.)
+        await self._ensure_probed()
+        args = ["exec", "-s", name]
+        if self._version >= _EXEC_TIMEOUT_SINCE:
+            args += ["--timeout", str(_NO_SILENCE_LIMIT_S)]
+        printed: list[str] = []
+
+        def on_chunk(stream: str, text: str) -> None:
+            if stream == "stdout":
+                printed.append(text)
+            if on_output is not None:
+                on_output(StreamOutput(name=stream, text=text))
+
+        try:
+            rc, out, err = await self._run(
+                args, stdin=code.encode(), timeout=timeout or float("inf"), on_chunk=on_chunk
+            )
+        except _ProcessTimeoutError as exc:
+            raise ExecutionTimeoutError(
+                f"The code ran past its {timeout:g}s timeout. It may still be running: the "
+                f"`colab` tool cannot interrupt it, so stop the session if it should not be.",
+                partial_output="".join(printed),
+            ) from exc
+        if rc != 0 and _not_found(out, err):
+            raise RuntimeUnavailableError(f"Session {name!r} is not running.")
         outputs: list[StreamOutput] = []
         if out:
             outputs.append(StreamOutput(name="stdout", text=out))
         if err:
             outputs.append(StreamOutput(name="stderr", text=err))
-        if on_output is not None:
-            for o in outputs:
-                on_output(o)
         return ExecutionResult(status="ok" if rc == 0 else "error", outputs=list(outputs))
 
     async def upload(self, name: str, local_path: Path, remote_path: str) -> None:
         args = ["upload", "-s", name, str(local_path), remote_path]
         rc, out, err = await self._run(args)
         if rc != 0 or not parser.parse_upload_ok(out):
-            raise CLIError(
-                f"upload failed (exit {rc})", argv=args, returncode=rc, stdout=out, stderr=err
-            )
+            raise FileTransferError(f"upload failed (exit {rc}): {(err or out).strip()[-300:]}")
 
     async def download(self, name: str, remote_path: str, local_path: Path) -> None:
         args = ["download", "-s", name, remote_path, str(local_path)]
         rc, out, err = await self._run(args)
         if rc != 0 or not parser.parse_download_ok(out):
-            raise CLIError(
-                f"download failed (exit {rc})", argv=args, returncode=rc, stdout=out, stderr=err
-            )
+            raise FileTransferError(f"download failed (exit {rc}): {(err or out).strip()[-300:]}")
 
     async def stop(self, name: str) -> None:
         args = ["stop", "-s", name]
         rc, out, err = await self._run(args)
+        if rc != 0 and _not_found(out, err):
+            return  # already gone, which is what was asked for
         if rc != 0:
             raise CLIError(
                 f"`colab stop` failed (exit {rc})",
@@ -207,30 +260,36 @@ class ColabCliTransport(TransportAdapter):
         except CLIError:
             return  # never block real work on a failed probe
         version = parser.parse_version(out)
-        if version and version != parser.PINNED_CLI_VERSION:
+        self._version = parser.version_tuple(version)
+        if version and self._version < _EXEC_TIMEOUT_SINCE:
             _log.warning(
-                "google-colab-cli %s differs from the pinned %s; stdout parsing may drift "
-                "(pin `google-colab-cli==%s` or update the parser).",
+                "google-colab-cli %s drops any code that prints nothing for 10 seconds. Upgrade "
+                "it with `uv tool upgrade google-colab-cli`, or use `-t api`.",
                 version,
+            )
+        elif version and not parser.is_tested_version(version):
+            _log.warning(
+                "google-colab-cli %s differs from the versions colabctl was tested with "
+                "(%s to %s); if something is misread, install %s.",
+                version,
+                parser.OLDEST_CLI_VERSION,
                 parser.PINNED_CLI_VERSION,
                 parser.PINNED_CLI_VERSION,
             )
 
     def _resolve_bin(self) -> str:
-        """Resolve the ``colab`` executable: PATH first, then colabctl's own environment.
+        """Resolve the ``colab`` executable: colabctl's own environment first, then PATH.
 
-        The env fallback matters for ``uv tool``/pipx installs: a google-colab-cli co-installed
-        into colabctl's venv (e.g. ``uv tool install --with google-colab-cli "colabctl[all]"``)
-        lands its ``colab`` script in that venv's ``bin`` but NOT on the user's PATH, so a bare
-        name would not be found. We look next to ``sys.executable`` to bridge that gap.
+        ``colabctl[cli]`` depends on google-colab-cli, so the copy installed beside colabctl
+        is the version it was tested with, whereas one on PATH can be years apart. (An
+        installed tool's own scripts are usually not on PATH, hence looking next to
+        ``sys.executable``.) A path given explicitly is used as is.
         """
-        on_path = shutil.which(self._bin)
-        if on_path is not None:
-            return on_path
-        sibling = Path(sys.executable).parent / self._bin
-        if sibling.exists():
-            return str(sibling)
-        return self._bin  # not found anywhere → the subprocess raises → friendly CLIError below
+        if self._bin == Path(self._bin).name:
+            sibling = Path(sys.executable).parent / self._bin
+            if sibling.exists():
+                return str(sibling)
+        return shutil.which(self._bin) or self._bin  # missing: a friendly CLIError below
 
     async def _run(
         self,
@@ -238,6 +297,7 @@ class ColabCliTransport(TransportAdapter):
         *,
         stdin: bytes | None = None,
         timeout: float | None = None,
+        on_chunk: Callable[[str, str], None] | None = None,
     ) -> tuple[int, str, str]:
         if args and args[0] != "version":
             await self._ensure_probed()
@@ -245,31 +305,56 @@ class ColabCliTransport(TransportAdapter):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
-                stdin=asyncio.subprocess.PIPE if stdin is not None else None,
+                stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, "PYTHONUNBUFFERED": "1"},  # so output can be streamed
             )
         except FileNotFoundError as exc:
-            raise CLIError(
-                f"`{self._bin}` (google-colab-cli) isn't installed — the default `cli` "
-                "transport drives Colab through it, and colabctl does not bundle it (it needs "
-                "Python >= 3.12; colabctl supports 3.11+). Either install it alongside colabctl:\n"
-                '    uv tool install --with google-colab-cli "colabctl[all]"\n'
+            raise CLIMissingError(
+                f"`{self._bin}` (google-colab-cli) isn't installed, and the `cli` transport "
+                "drives Colab through it. Either install it alongside colabctl:\n"
+                '    uv tool install "colabctl[all]"\n'
                 "or use a transport that needs no external binary:\n"
-                "    colabctl -t browser ...                          # logged-in Colab tab\n"
-                "    COLABCTL_ENABLE_NATIVE=1 colabctl -t native ...   # direct API (opt-in)",
+                "    colabctl -t api ...        # Google's official Colab API\n"
+                "    colabctl -t browser ...    # a logged-in Colab tab",
                 argv=argv,
             ) from exc
 
+        collected: dict[str, list[str]] = {"stdout": [], "stderr": []}
+
+        async def _read(name: str, stream: asyncio.StreamReader | None) -> None:
+            assert stream is not None
+            decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
+            while chunk := await stream.read(65536):
+                text = decode(chunk)
+                collected[name].append(text)
+                if on_chunk is not None and text:
+                    on_chunk(name, text)
+
+        async def _talk() -> int:
+            if stdin is not None:
+                assert proc.stdin is not None
+                try:
+                    proc.stdin.write(stdin)
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # it exited without reading; its exit code says why
+            await asyncio.gather(_read("stdout", proc.stdout), _read("stderr", proc.stderr))
+            return await proc.wait()
+
         budget = timeout if timeout is not None else self._process_timeout
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(stdin), timeout=budget)
+            returncode = await asyncio.wait_for(
+                _talk(), timeout=None if budget == float("inf") else budget
+            )
         except TimeoutError as exc:
-            proc.kill()
-            await proc.wait()
-            raise CLIError(f"`colab {args[0]}` timed out after {budget}s", argv=argv) from exc
-        return (
-            proc.returncode if proc.returncode is not None else -1,
-            stdout_b.decode(errors="replace"),
-            stderr_b.decode(errors="replace"),
-        )
+            raise _ProcessTimeoutError(
+                f"`colab {args[0]}` timed out after {budget:g}s", argv=argv
+            ) from exc
+        finally:
+            if proc.returncode is None:  # timed out or cancelled: never leave it behind
+                proc.kill()
+                await proc.wait()
+        return returncode, "".join(collected["stdout"]), "".join(collected["stderr"])

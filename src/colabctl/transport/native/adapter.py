@@ -23,26 +23,30 @@ import contextlib
 import os
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 from pydantic import BaseModel
 
 from colabctl.auth.base import AuthProvider
 from colabctl.errors import (
+    ColabctlError,
     ConfigurationError,
     FileTransferError,
     KeepAliveError,
     KernelError,
     RuntimeUnavailableError,
+    SessionNotFoundError,
     TransportError,
 )
 from colabctl.models import (
     Assignment,
     ExecutionResult,
+    MachineShape,
     RuntimeProxyInfo,
     RuntimeSpec,
     SessionInfo,
@@ -52,6 +56,7 @@ from colabctl.observability import get_logger
 from colabctl.secrets.base import SecretStore
 from colabctl.state import RecordState, StateStore, StoredSession, utcnow
 from colabctl.transport.base import Capabilities, OutputCallback, TransportAdapter
+from colabctl.transport.cli.session_file import cli_session_names
 from colabctl.transport.native.client import ColabBackendClient
 from colabctl.transport.native.contents import ContentsTransfer
 from colabctl.transport.native.kernel import (
@@ -112,19 +117,34 @@ def _try_default_secrets() -> SecretStore | None:
     return None
 
 
+def _absolute(remote_path: str) -> str:
+    """Resolve a relative remote path the way the runtime's own code would.
+
+    Code on Colab runs in ``/content`` while the file API is rooted at ``/``, so a bare
+    ``data.csv`` would land where no script looks for it. ``content/data.csv`` is kept as the
+    long-standing spelling of ``/content/data.csv``.
+    """
+    if remote_path.startswith(("/", "content/")):
+        return remote_path
+    return f"/content/{remote_path.removeprefix('./')}"
+
+
 @dataclass
 class _Session:
     info: SessionInfo
     assignment: Assignment
     notebook_id: uuid.UUID | None = None
     kernel: KernelProtocol | None = None
-    proxy_deadline: float | None = None  # time.monotonic() when the proxy token expires
+    proxy_deadline: float | None = None  # time.time() when the proxy token expires
 
 
 class ReconcileReport(BaseModel):
     """The diff between the server's live assignments and our local records."""
 
-    orphan_endpoints: list[str] = []  # live on the server, no active local record
+    orphan_endpoints: list[str] = []  # live on the server, and nothing we know of uses it
+    #: Live runtimes that belong to someone else we can name, as ``{endpoint: owner}``: a
+    #: session of Google's ``colab`` CLI, or one made through another colabctl transport.
+    foreign: dict[str, str] = {}
     stale_sessions: list[str] = []  # active records whose runtime is gone
     live_tracked: list[str] = []  # endpoints both live on the server and tracked locally
 
@@ -206,6 +226,7 @@ class NativeColabTransport(TransportAdapter):
             keepalive=True,
             file_transfer=True,
             notebook_execution=False,
+            self_release=True,
             caveats=[
                 "Custom /tun/m/* transport; opt-in and disabled by default.",
                 "keep_alive() uses the tunnel keep-alive ping from google-colab-cli: "
@@ -221,20 +242,21 @@ class NativeColabTransport(TransportAdapter):
         )
 
     async def allocate(self, spec: RuntimeSpec) -> SessionInfo:
+        if spec.name is not None:
+            await self._refuse_duplicate(spec.name)
         # Generate the notebook id ourselves (instead of letting the client mint and
         # discard one) so we can persist it — it is the seed for reattach + refresh.
         notebook_id = uuid.uuid4()
+        extra: dict[str, Any] = {}
+        if spec.machine_shape is not MachineShape.STANDARD:
+            extra["machine_shape"] = spec.machine_shape
+        if spec.runtime_version is not None:
+            extra["runtime_version"] = spec.runtime_version
         assignment = await self._client.assign(
-            accelerator=spec.accelerator, notebook_id=notebook_id
+            accelerator=spec.accelerator, notebook_id=notebook_id, **extra
         )
         name = spec.name or assignment.endpoint
-        info = SessionInfo(
-            name=name,
-            endpoint=assignment.endpoint,
-            accelerator=assignment.accelerator,
-            variant=assignment.variant,
-            status=SessionStatus.IDLE,
-        )
+        info = self._info(name, assignment, SessionStatus.IDLE)
         self._sessions[name] = _Session(
             info=info,
             assignment=assignment,
@@ -243,6 +265,28 @@ class NativeColabTransport(TransportAdapter):
         )
         self._persist(name, notebook_id, assignment)
         return info
+
+    async def _refuse_duplicate(self, name: str) -> None:
+        """Reusing a live session's name would orphan its runtime, so refuse."""
+        record = self._state.get_session(name)
+        if record is None or record.state is not RecordState.ACTIVE:
+            return
+        if any(a.endpoint == record.endpoint for a in await self._client.list_assignments()):
+            raise ConfigurationError(
+                f"A session named {name!r} is already running. Use it with "
+                f"`colabctl exec -s {name}`, or stop it first with `colabctl stop {name}`."
+            )
+
+    def _info(self, name: str, a: Assignment, status: SessionStatus) -> SessionInfo:
+        return SessionInfo(
+            name=name,
+            endpoint=a.endpoint,
+            accelerator=a.accelerator,
+            variant=a.variant,
+            machine_shape=a.machine_shape,
+            status=status,
+            transport=self.name,
+        )
 
     async def attach(self, name: str) -> SessionInfo:
         """Reconnect to a session created (possibly by another process) and recorded.
@@ -284,7 +328,7 @@ class NativeColabTransport(TransportAdapter):
         """
         sess = self._sessions.get(name)
         if sess is not None and sess.proxy_deadline is not None:
-            return sess.proxy_deadline - time.monotonic()
+            return sess.proxy_deadline - time.time()
         record = self._state.get_session(name)
         if record is not None:
             return record.proxy_token_seconds_remaining()
@@ -298,41 +342,48 @@ class NativeColabTransport(TransportAdapter):
         so a runtime shows under the name you gave it even from a fresh process.
         """
         assignments = await self._client.list_assignments()
-        mem_name = {s.assignment.endpoint: s.info.name for s in self._sessions.values()}
-        rec_name = {
-            r.endpoint: r.name
+        ours = {s.assignment.endpoint: (s.info.name, self.name) for s in self._sessions.values()}
+        records = {
+            r.endpoint: (r.name, r.transport)
             for r in self._state.list_sessions()
-            if r.transport == self.name and r.state is RecordState.ACTIVE
+            if r.state is RecordState.ACTIVE
         }
-        return [
-            SessionInfo(
-                name=mem_name.get(a.endpoint) or rec_name.get(a.endpoint) or a.endpoint,
-                endpoint=a.endpoint,
-                accelerator=a.accelerator,
-                variant=a.variant,
-                status=SessionStatus.UNKNOWN,
-            )
-            for a in assignments
-        ]
+        cli = {endpoint: (name, "cli") for endpoint, name in cli_session_names().items()}
+        owners = {**cli, **records, **ours}
+        sessions: list[SessionInfo] = []
+        for a in assignments:
+            name, transport = owners.get(a.endpoint, (a.endpoint, None))
+            info = self._info(name, a, SessionStatus.UNKNOWN)
+            sessions.append(info.model_copy(update={"transport": transport}))
+        return sessions
 
     async def status(self, name: str) -> SessionInfo | None:
-        sess = self._sessions.get(name)
-        if sess is not None:
-            return sess.info
-        record = self._state.get_session(name)
-        if (
-            record is None
-            or record.transport != self.name
-            or record.state is not RecordState.ACTIVE
-        ):
+        """The session with its live kernel state, or ``None`` if it is not running."""
+        if name not in self._sessions:
+            record = self._state.get_session(name)
+            if (
+                record is None
+                or record.transport != self.name
+                or record.state is not RecordState.ACTIVE
+            ):
+                return None
+        # A released machine answers for a little while longer, so its kernels alone prove nothing.
+        if not await self.is_live(name):
             return None
-        return SessionInfo(
-            name=record.name,
-            endpoint=record.endpoint,
-            accelerator=record.accelerator,
-            variant=record.variant,
-            status=SessionStatus.UNKNOWN,
-        )
+        try:
+            url, token = await self._proxy(name)
+            kernels = await self._client.list_kernels(url, proxy_token=token)
+        except RuntimeUnavailableError:
+            return None
+        except (TransportError, FileTransferError) as exc:
+            _log.info("native: could not read kernel state for %s: %s", name, exc)
+            state = SessionStatus.UNKNOWN
+        else:
+            busy = any(k.get("execution_state") == "busy" for k in kernels)
+            state = SessionStatus.BUSY if busy else SessionStatus.IDLE
+        sess = await self._ensure(name)
+        sess.info = sess.info.model_copy(update={"status": state})
+        return sess.info
 
     async def execute(
         self,
@@ -347,11 +398,23 @@ class NativeColabTransport(TransportAdapter):
 
     async def upload(self, name: str, local_path: Path, remote_path: str) -> None:
         proxy_url, proxy_token = await self._proxy(name)
-        await self._contents.upload(proxy_url, proxy_token, local_path, remote_path)
+        await self._contents.upload(
+            proxy_url,
+            proxy_token,
+            local_path,
+            _absolute(remote_path),
+            renew=lambda: self._proxy(name),
+        )
 
     async def download(self, name: str, remote_path: str, local_path: Path) -> None:
         proxy_url, proxy_token = await self._proxy(name)
-        await self._contents.download(proxy_url, proxy_token, remote_path, local_path)
+        await self._contents.download(
+            proxy_url,
+            proxy_token,
+            _absolute(remote_path),
+            local_path,
+            renew=lambda: self._proxy(name),
+        )
 
     async def stop(self, name: str) -> None:
         """Release the runtime and forget it — never a silent no-op (the v0.2 leak bug).
@@ -361,13 +424,8 @@ class NativeColabTransport(TransportAdapter):
         :class:`RuntimeUnavailableError` instead of pretending to have stopped something.
         The local record/token are removed only once release is confirmed.
         """
-        sess = self._sessions.pop(name, None)
-        endpoint: str | None = None
-        if sess is not None:
-            if sess.kernel is not None:
-                with contextlib.suppress(Exception):
-                    await sess.kernel.stop()
-            endpoint = sess.assignment.endpoint
+        sess = self._sessions.get(name)
+        endpoint = sess.assignment.endpoint if sess is not None else None
         record = self._state.get_session(name)
         if endpoint is None and record is not None:
             endpoint = record.endpoint
@@ -377,6 +435,11 @@ class NativeColabTransport(TransportAdapter):
                 raise RuntimeUnavailableError(f"No such native session to stop: {name!r}")
             endpoint = name
         await self._release(endpoint)
+        # Only now: if the release failed, the session must still be there to stop again.
+        self._sessions.pop(name, None)
+        if sess is not None and sess.kernel is not None:
+            with contextlib.suppress(Exception):
+                await sess.kernel.stop()
         self._delete_token(name)
         self._state.delete_session(name)
 
@@ -406,7 +469,11 @@ class NativeColabTransport(TransportAdapter):
                     exc,
                 )
         kernel = await self._kernel(name)
-        await kernel.execute("None", timeout=_KEEPALIVE_PING_TIMEOUT_S)
+        ping = getattr(kernel, "ping", None)
+        if ping is not None:  # never interrupts code that is running
+            await ping(timeout=_KEEPALIVE_PING_TIMEOUT_S)
+        else:
+            await kernel.execute("None", timeout=_KEEPALIVE_PING_TIMEOUT_S)
 
     def _endpoint_for(self, name: str) -> str | None:
         record = self._state.get_session(name)
@@ -434,17 +501,18 @@ class NativeColabTransport(TransportAdapter):
         """Interrupt the running cell on this session's kernel through REST.
 
         Lets an agent stop a runaway computation without killing the whole runtime
-        (which the v0.2 transport could only do). Requires a started kernel.
+        (which the v0.2 transport could only do), including code another process started.
         """
         sess = await self._ensure(name)
-        rpi = sess.assignment.runtime_proxy_info
-        if rpi is None:
-            raise RuntimeUnavailableError(f"Session {name!r} has no runtime proxy info.")
-        kernel = await self._kernel(name)
-        kernel_id = kernel.kernel_id
+        # The recorded kernel is the one the code is running on, whichever process started it.
+        kernel_id = sess.kernel.kernel_id if sess.kernel is not None else None
         if kernel_id is None:
-            raise KernelError(f"Session {name!r} kernel id unknown; cannot interrupt.")
-        await self._client.interrupt_kernel(rpi.url, kernel_id, proxy_token=rpi.token)
+            record = self._state.get_session(name)
+            kernel_id = record.kernel_id if record is not None else None
+        if kernel_id is None:
+            raise KernelError(f"Nothing has been run on session {name!r} yet.")
+        url, token = await self._proxy(name)
+        await self._client.interrupt_kernel(url, kernel_id, proxy_token=token)
 
     async def reconnect(self, name: str) -> None:
         """Re-dial this session's kernel after a dropped websocket (keeps in-kernel state).
@@ -468,22 +536,42 @@ class NativeColabTransport(TransportAdapter):
     async def reconcile(self) -> ReconcileReport:
         """Diff live server assignments against local records (no mutation)."""
         live = {a.endpoint for a in await self._client.list_assignments()}
+        foreign = {
+            endpoint: f"colab CLI session {name!r}"
+            for endpoint, name in cli_session_names().items()
+        }
+        foreign |= {
+            r.endpoint: f"{r.transport} session {r.name!r}"
+            for r in self._state.list_sessions()
+            if r.transport != self.name and r.state is RecordState.ACTIVE
+        }
         active = {
             r.endpoint: r.name
             for r in self._state.list_sessions()
             if r.transport == self.name and r.state is RecordState.ACTIVE
         }
         return ReconcileReport(
-            orphan_endpoints=sorted(live - set(active)),
+            orphan_endpoints=sorted(live - set(active) - set(foreign)),
+            foreign={
+                ep: owner for ep, owner in sorted(foreign.items()) if ep in live - set(active)
+            },
             stale_sessions=sorted(name for ep, name in active.items() if ep not in live),
             live_tracked=sorted(live & set(active)),
         )
 
-    async def gc(self, *, release_orphans: bool = False, prune_stale: bool = True) -> GcReport:
+    async def gc(
+        self,
+        *,
+        release_orphans: bool = False,
+        prune_stale: bool = True,
+        only: Collection[str] | None = None,
+    ) -> GcReport:
         """Reconcile and optionally clean up: release orphan runtimes, prune dead records.
 
-        ``release_orphans`` unassigns server-side runtimes with no local record (paid
-        leaks — e.g. from a v0.2 client that lost track on exit). ``prune_stale`` drops
+        ``release_orphans`` unassigns server-side runtimes that nothing we know of is using.
+        That can include a notebook open in a browser, which leaves no local trace, so ask
+        before passing it, and pass what was agreed to as ``only``: others may have started since.
+        Runtimes of other known tools are never touched. ``prune_stale`` drops
         local records whose runtime is gone. Default is the safe, non-destructive path
         (prune dead records only); the CLI surfaces ``--release-orphans`` explicitly.
         """
@@ -491,6 +579,8 @@ class NativeColabTransport(TransportAdapter):
         released: list[str] = []
         if release_orphans:
             for endpoint in report.orphan_endpoints:
+                if only is not None and endpoint not in only:
+                    continue
                 try:
                     await self._release(endpoint)
                     released.append(endpoint)
@@ -520,7 +610,8 @@ class NativeColabTransport(TransportAdapter):
     def _deadline(assignment: Assignment) -> float | None:
         rpi = assignment.runtime_proxy_info
         if rpi is not None and rpi.token_expires_in_seconds:
-            return time.monotonic() + rpi.token_expires_in_seconds
+            # Not the monotonic clock: that one stops while a laptop sleeps.
+            return time.time() + rpi.token_expires_in_seconds
         return None
 
     async def _ensure(self, name: str) -> _Session:
@@ -529,10 +620,15 @@ class NativeColabTransport(TransportAdapter):
         if sess is not None:
             return sess
         record = self._state.get_session(name)
-        if record is None or record.transport != self.name:
-            raise RuntimeUnavailableError(f"No such native session: {name!r}")
+        if record is None:
+            raise SessionNotFoundError(f"No such {self.name} session: {name!r}")
+        if record.transport != self.name:
+            raise ConfigurationError(
+                f"Session {name!r} was created with the {record.transport!r} transport. Use "
+                f"`-t {record.transport}`, or leave `-t` out to have it chosen for you."
+            )
         if record.state is not RecordState.ACTIVE:
-            raise RuntimeUnavailableError(f"Native session {name!r} was terminated.")
+            raise RuntimeUnavailableError(f"Session {name!r} was terminated.")
         sess = await self._attach_from_record(record)
         self._sessions[name] = sess
         return sess
@@ -565,13 +661,7 @@ class NativeColabTransport(TransportAdapter):
                 notebook_id, accelerator=record.accelerator
             )
             self._persist(record.name, notebook_id, assignment)
-        info = SessionInfo(
-            name=record.name,
-            endpoint=assignment.endpoint,
-            accelerator=assignment.accelerator,
-            variant=assignment.variant,
-            status=SessionStatus.UNKNOWN,
-        )
+        info = self._info(record.name, assignment, SessionStatus.UNKNOWN)
         return _Session(
             info=info,
             assignment=assignment,
@@ -580,8 +670,11 @@ class NativeColabTransport(TransportAdapter):
         )
 
     async def _proxy(self, name: str) -> tuple[str, str]:
-        """The (proxy_url, proxy_token) for a session's runtime, for REST transfer."""
+        """The (proxy_url, proxy_token) for a session, renewed when close to expiring."""
         sess = await self._ensure(name)
+        remaining = None if sess.proxy_deadline is None else sess.proxy_deadline - time.time()
+        if remaining is not None and remaining < _TOKEN_REUSE_MARGIN_S:
+            await self.refresh_token(name)
         rpi = sess.assignment.runtime_proxy_info
         if rpi is None:
             raise FileTransferError(
@@ -589,18 +682,58 @@ class NativeColabTransport(TransportAdapter):
             )
         return rpi.url, rpi.token
 
+    async def _fresh_proxy(self, name: str) -> tuple[str, str]:
+        """New credentials, which also proves the runtime still exists.
+
+        Raises :class:`RuntimeUnavailableError` if it does not.
+        """
+        await self.refresh_token(name)
+        return await self._proxy(name)
+
     async def _kernel(self, name: str) -> KernelProtocol:
         sess = await self._ensure(name)
         if sess.kernel is None:
-            rpi = sess.assignment.runtime_proxy_info
-            if rpi is None:
+            if sess.assignment.runtime_proxy_info is None:
                 raise RuntimeUnavailableError(
                     f"Session {name!r} has no runtime proxy info; cannot connect kernel."
                 )
-            kernel = self._kernel_factory(rpi.url, rpi.token)
-            await kernel.start()
+            try:
+                kernel = await self._connect_kernel(name, *await self._proxy(name))
+            except (RuntimeUnavailableError, ConfigurationError):
+                raise
+            except Exception as exc:
+                # A cached token hides whether the runtime is still there. Asking for a new
+                # one settles it: this raises RuntimeUnavailableError if it was reclaimed.
+                _log.info("native: kernel connection for %s failed (%s); refreshing", name, exc)
+                credentials = await self._fresh_proxy(name)
+                try:
+                    kernel = await self._connect_kernel(name, *credentials)
+                except Exception as again:
+                    detail = str(again) if isinstance(again, ColabctlError) else ""
+                    raise TransportError(
+                        f"Could not connect to the kernel of session {name!r}: "
+                        f"{detail or type(again).__name__}"
+                    ) from again
             sess.kernel = kernel
+            self._remember_kernel(name, kernel.kernel_id)
         return sess.kernel
+
+    async def _connect_kernel(self, name: str, url: str, token: str) -> KernelProtocol:
+        kernel = self._kernel_factory(url, token)
+        bind = getattr(kernel, "bind", None)
+        if bind is not None:
+            record = self._state.get_session(name)
+            bind(
+                kernel_id=record.kernel_id if record is not None else None,
+                refresh=lambda: self._fresh_proxy(name),
+            )
+        await kernel.start()
+        return kernel
+
+    def _remember_kernel(self, name: str, kernel_id: str | None) -> None:
+        record = self._state.get_session(name)
+        if record is not None and kernel_id is not None and record.kernel_id != kernel_id:
+            self._state.put_session(record.model_copy(update={"kernel_id": kernel_id}))
 
     async def _release(self, endpoint: str) -> None:
         """Unassign a runtime, confirming it is gone before declaring success.
@@ -626,6 +759,8 @@ class NativeColabTransport(TransportAdapter):
         expires_at = None
         if rpi is not None and rpi.token_expires_in_seconds:
             expires_at = utcnow() + timedelta(seconds=rpi.token_expires_in_seconds)
+        previous = self._state.get_session(name)
+        same_runtime = previous is not None and previous.endpoint == assignment.endpoint
         self._state.put_session(
             StoredSession(
                 name=name,
@@ -638,13 +773,15 @@ class NativeColabTransport(TransportAdapter):
                 accelerator=assignment.accelerator,
                 variant=assignment.variant,
                 machine_shape=assignment.machine_shape,
+                kernel_id=previous.kernel_id if previous and same_runtime else None,
+                created_at=previous.created_at if previous and same_runtime else utcnow(),
                 account=self._account,
                 authuser=self._authuser,
             )
         )
 
     def _token_key(self, name: str) -> str:
-        return f"native-proxy:{self._account}:{name}"
+        return f"{self.name}-proxy:{self._account}:{name}"
 
     def _save_token(self, name: str, token: str) -> str | None:
         if self._secrets is None:

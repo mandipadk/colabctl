@@ -51,14 +51,33 @@ print(sorted(env))
 When no W&B credential is available, colabctl disables W&B for the job instead of placing a
 secret in the job specification.
 
+## Take whichever GPU is free
+
+```python
+import asyncio
+from colabctl import ColabClient
+
+async def main():
+    async with ColabClient() as colab:
+        gpu = await colab.allocate(
+            gpu="A100,L4,T4", wait=1800, idle_timeout=1800, on_progress=print
+        )
+        async with gpu:
+            await gpu.upload("project", "project")
+            result = await gpu.run("import os; print(os.listdir('project'))", timeout=60)
+            print(result.text)
+            await gpu.download("project", "copy", recursive=True)
+
+asyncio.run(main())
+```
+
 ## Run a detached Colab process
 
 ```bash
-export COLABCTL_ENABLE_NATIVE=1
-JOB_ID=$(colabctl --transport native job run train.py --detach --gpu T4)
-colabctl --transport native job status "$JOB_ID"
-colabctl --transport native job logs "$JOB_ID" --follow
-colabctl --transport native job result "$JOB_ID"
+JOB_ID=$(colabctl job run train.py --detach --gpu T4)
+colabctl job status "$JOB_ID"
+colabctl job logs "$JOB_ID" --follow
+colabctl job result "$JOB_ID"
 ```
 
 The process survives the submitting shell and connection while its runtime remains available.

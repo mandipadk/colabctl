@@ -102,7 +102,7 @@ def test_sessions_lists_items(monkeypatch):
 def test_status_not_found(monkeypatch):
     _patch(monkeypatch, FakeTransport())
     result = runner.invoke(cli_mod.app, ["status", "ghost"])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "not found" in result.output
 
 

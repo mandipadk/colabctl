@@ -6,8 +6,9 @@ Copy-pasteable flows that the one-line `--help` can't convey. Verify flags with
 ## 1. Quick: run a script on a Colab GPU
 
 ```bash
-colabctl run train.py --gpu T4          # allocate → run → release
-colabctl run train.py --gpu T4 --keep   # keep the runtime for follow-up `exec`
+colabctl run train.py --gpu A100,L4,T4 -- --epochs 3   # first GPU available → run → release
+colabctl run train.py --gpu T4 --req einops --env HF_TOKEN \
+  --upload data --download outputs                     # bring packages, a secret, files
 ```
 
 ## 2. Durable training that survives a runtime reclaim (the moat)
@@ -15,7 +16,7 @@ colabctl run train.py --gpu T4 --keep   # keep the runtime for follow-up `exec`
 Make the workload checkpoint to Drive/disk and resume idempotently, then:
 
 ```bash
-ID=$(colabctl job run train.py --backend colab --gpu A100 --detach --resumable)
+ID=$(colabctl job run train.py --gpu A100,L4 --wait 1h --detach --resumable --autostop 2h)
 colabctl job status "$ID"         # cross-process; safe to close your shell
 colabctl job logs "$ID" --follow  # stitched across auto-resume incarnations
 colabctl job result "$ID"         # blocks until terminal
@@ -25,6 +26,10 @@ colabctl job gc                   # reconcile/prune when done
 
 If the runtime is reclaimed, colabctl re-allocates and the job auto-resumes from its checkpoint
 (bounded by an incarnation cap so a flapping runtime can't bill GPUs forever).
+
+Collect the result before `--autostop` runs out. If the runtime released itself first, the job is
+`LOST`: it may well have finished. Check what it saved (Drive, a tracker) before `job resume`,
+which runs it again and costs compute units.
 
 ## 3. Find the cheapest place to run, with a hard budget
 
@@ -62,14 +67,20 @@ colabctl notebook run experiment.ipynb \
 ## 7. Check entitlement before committing
 
 ```bash
+colabctl doctor          # everything at once, with the fix for each problem
+colabctl gpus            # which GPUs the plan allows
 colabctl auth status     # are Colab/Drive credentials set up?
 colabctl quota           # compute-unit balance, burn rate, runway, entitled GPUs
 colabctl job backends    # which backends are configured + their capabilities
 ```
 
-## Transport notes
+## 8. Work interactively across several calls
 
-- Default transport is `cli` (Google's `colab` binary, bundled in `colabctl[cli]`). For the
-  durable detached-job features and cross-process `attach`, use the native transport:
-  `COLABCTL_ENABLE_NATIVE=1 colabctl -t native job run ... --detach --resumable`.
-- No external binary available? `-t native` (opt-in) and `-t browser` (logged-in tab) need none.
+```bash
+colabctl new --gpu A100,L4,T4 --wait 30m --autostop 30m -s work
+colabctl upload work ./project project
+colabctl exec -s work -c "import sys; sys.path.insert(0, 'project'); import model"
+colabctl exec -s work -f evaluate.py --timeout 600     # variables from before are still there
+colabctl download work outputs ./outputs -r
+colabctl stop work
+```

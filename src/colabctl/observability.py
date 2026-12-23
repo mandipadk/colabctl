@@ -17,6 +17,7 @@ import json as _json
 import logging
 import os
 import random
+import sys
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from typing import Any, TypeVar
@@ -116,6 +117,24 @@ class _EventSinkHandler(logging.Handler):
                 _event_sink(_record_payload(record))
 
 
+class _NoticeHandler(logging.Handler):
+    """Prints warnings for a person to read, on whatever stderr is at that moment."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with suppress(Exception):
+            print(f"[colabctl] {record.getMessage()}", file=sys.stderr, flush=True)
+
+
+def show_warnings() -> None:
+    """Show this package's warnings on stderr, for the command line and the MCP server.
+
+    Does nothing if logging was already configured.
+    """
+    root = logging.getLogger(_ROOT_LOGGER_NAME)
+    if all(isinstance(h, logging.NullHandler) for h in root.handlers):
+        root.addHandler(_NoticeHandler(level=logging.WARNING))
+
+
 def configure_logging(
     level: int | str = logging.INFO, *, stream: bool = True, json_logs: bool | None = None
 ) -> None:
@@ -127,16 +146,18 @@ def configure_logging(
     """
     logger = logging.getLogger(_ROOT_LOGGER_NAME)
     logger.setLevel(level)
+    for handler in [h for h in logger.handlers if isinstance(h, _NoticeHandler)]:
+        logger.removeHandler(handler)  # this replaces :func:`show_warnings`
     use_json = json_logs if json_logs is not None else bool(os.environ.get("COLABCTL_LOG_JSON"))
     if stream and not any(isinstance(h, logging.StreamHandler) for h in logger.handlers):
-        handler: logging.Handler = logging.StreamHandler()
-        handler.addFilter(_CorrelationFilter())
-        handler.setFormatter(
+        console: logging.Handler = logging.StreamHandler()
+        console.addFilter(_CorrelationFilter())
+        console.setFormatter(
             JsonFormatter()
             if use_json
             else logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
         )
-        logger.addHandler(handler)
+        logger.addHandler(console)
     if not any(isinstance(h, _EventSinkHandler) for h in logger.handlers):
         sink_handler = _EventSinkHandler()
         sink_handler.addFilter(_CorrelationFilter())

@@ -1,6 +1,6 @@
 """Client for the custom Colab ``/tun/m/*`` assignment protocol.
 
-The protocol implementation is compatible with ``google-colab-cli`` v0.5.7. Pure helpers
+The protocol implementation is compatible with ``google-colab-cli`` v0.8.1. Pure helpers
 (``web_safe_nbh``, ``strip_xssi``, ``build_assign_params``,
 the public-API-key decode) are deterministic and unit-tested offline; the network
 methods use an injected ``httpx.AsyncClient`` and a pluggable bearer-token provider
@@ -15,6 +15,8 @@ activity instead; see ``NativeColabTransport.keep_alive``.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -25,6 +27,8 @@ import httpx
 from colabctl.errors import (
     AcceleratorUnavailableError,
     AllocationError,
+    AuthError,
+    CapacityUnavailableError,
     KeepAliveError,
     KernelError,
     RuntimeUnavailableError,
@@ -32,7 +36,9 @@ from colabctl.errors import (
     TransportError,
 )
 from colabctl.models import Accelerator, Assignment, MachineShape, RuntimeProxyInfo, Variant
-from colabctl.observability import retry_async
+from colabctl.observability import get_logger, retry_async
+
+_log = get_logger("transport.native")
 
 # The backend encodes ``variant`` as an integer (AssignmentVariant: DEFAULT=0/GPU=1/TPU=2),
 # while our domain ``Variant`` is a string enum — map between them on the wire boundary.
@@ -113,6 +119,7 @@ def build_assign_params(
     *,
     variant: Variant | None = None,
     accelerator: Accelerator | None = None,
+    machine_shape: MachineShape = MachineShape.STANDARD,
 ) -> dict[str, str]:
     """Build the ``/tun/m/assign`` query params (``authuser`` is added per-request)."""
     params: dict[str, str] = {"nbh": nbh}
@@ -120,6 +127,8 @@ def build_assign_params(
         params["variant"] = variant.value
     if accelerator is not None:
         params["accelerator"] = accelerator.value
+    if machine_shape is MachineShape.HIGH_RAM:
+        params["shape"] = "hm"
     return params
 
 
@@ -183,6 +192,17 @@ def assignment_from_wire(d: dict[str, Any]) -> Assignment:
 TokenProvider = Callable[[], Awaitable[str]]
 
 
+#: One retry: enough to ride out a blip without holding up the next choice in a ladder.
+_ASSIGN_ATTEMPTS = 2
+#: Allocation is slower than any other call.
+_ASSIGN_TIMEOUT_S = 120.0
+#: Longest to hold up an exit for releasing a runtime that is no longer wanted.
+_CLEANUP_TIMEOUT_S = 15.0
+_CLEANUP_STEP_S = 1.0
+#: Pause before asking whether an uncertain allocation went through.
+_ASSIGN_RECHECK_S = 3.0
+
+
 class ColabBackendClient:
     """Async client for the Colab ``/tun/m/*`` backend.
 
@@ -224,11 +244,15 @@ class ColabBackendClient:
         params: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
         json_body: object | None = None,
+        retries: int = 3,
+        timeout: float | None = None,
     ) -> httpx.Response:
         """Issue a request (auth + authuser + transient retry); map 412.
 
         Returns the response for any non-5xx status — including 4xx — so callers can
-        inspect it (e.g. assign maps 400 → AcceleratorUnavailableError).
+        inspect it (e.g. assign maps 400 → AcceleratorUnavailableError). Network failures
+        surface as :class:`TransportError`. Pass ``retries=0`` for a request that is not safe
+        to repeat blindly.
         """
         merged = await self._auth_headers()
         if headers:
@@ -237,24 +261,36 @@ class ColabBackendClient:
         if self._domain in url:  # Colab requires authuser on the frontend host
             req_params.setdefault("authuser", "0")
 
+        # Google's front end answers a POST that has no body with 411.
+        body = {} if method == "POST" and json_body is None else json_body
+        extra: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+
         async def _attempt() -> httpx.Response:
             r = await self._http.request(
-                method, url, params=req_params or None, headers=merged, json=json_body
+                method, url, params=req_params or None, headers=merged, json=body, **extra
             )
             # 5xx are transient — raise so retry_async backs off and re-issues.
             if r.status_code >= 500:
                 raise TransportError(f"{method} {url}: HTTP {r.status_code} (server error)")
             return r
 
-        resp = await retry_async(_attempt, retry_on=(httpx.TransportError, TransportError))
+        try:
+            resp = await retry_async(
+                _attempt, retries=retries, retry_on=(httpx.TransportError, TransportError)
+            )
+        except httpx.TransportError as exc:
+            raise TransportError(f"{method} {url}: {type(exc).__name__}: {exc}") from exc
         if resp.status_code == 412:
             raise TooManyAssignmentsError(
-                "Colab returned 412: the account already has too many assignments."
+                "Colab refused a new runtime (412): this account already has as many as it "
+                "may run at once, or has hit a temporary usage limit."
             )
         return resp
 
     @staticmethod
     def _parse(resp: httpx.Response) -> object | None:
+        if resp.status_code == 401:
+            raise AuthError("Colab rejected the login (401): it has expired or lacks a scope.")
         if not resp.is_success:
             raise TransportError(
                 f"{resp.request.method} {resp.url}: HTTP {resp.status_code} {resp.text[:300]!r}"
@@ -289,36 +325,82 @@ class ColabBackendClient:
         *,
         accelerator: Accelerator = Accelerator.T4,
         notebook_id: uuid.UUID | None = None,
+        machine_shape: MachineShape = MachineShape.STANDARD,
+        runtime_version: str | None = None,
     ) -> Assignment:
-        """Allocate a runtime (GET pre-flight → POST with XSRF token)."""
-        nb = notebook_id or uuid.uuid4()
-        nbh = web_safe_nbh(nb)
+        """Allocate a runtime (GET pre-flight → POST with XSRF token).
+
+        A POST that times out or returns 5xx may still have allocated something, so it is
+        never simply repeated: the pre-flight GET for the same notebook id is asked first, and
+        it returns the runtime if there is one. If there is none after a second try, Colab is
+        not handing one out and :class:`CapacityUnavailableError` is raised.
+        """
+        if runtime_version is not None:
+            raise AllocationError("Choosing a runtime version needs the official API (-t api).")
+        nbh = web_safe_nbh(notebook_id or uuid.uuid4())
         variant = Variant.for_accelerator(accelerator)
-        params = build_assign_params(nbh, variant=variant, accelerator=accelerator)
+        params = build_assign_params(
+            nbh, variant=variant, accelerator=accelerator, machine_shape=machine_shape
+        )
         url = f"{self._domain}{ASSIGN_PATH}"
+        failure = ""
+        for attempt in range(_ASSIGN_ATTEMPTS + 1):
+            pre = await self._request_json("GET", url, params=params)
+            if not isinstance(pre, dict):
+                raise AllocationError("Unexpected assign GET response (not an object).")
+            # An existing assignment carries an endpoint + runtimeProxyInfo directly.
+            if "endpoint" in pre and "runtimeProxyInfo" in pre:
+                return assignment_from_wire(pre)
+            if attempt == _ASSIGN_ATTEMPTS:
+                break  # that GET was only to make sure the last POST left nothing behind
+            xsrf = pre.get("token")
+            if not xsrf:
+                raise AllocationError("Assign GET did not return an XSRF token.")
+            try:
+                resp = await self._send(
+                    "POST",
+                    url,
+                    params=params,
+                    headers={XSRF_HEADER: xsrf},
+                    retries=0,
+                    timeout=_ASSIGN_TIMEOUT_S,
+                )
+            except AllocationError:
+                raise  # 412: a definite answer
+            except asyncio.CancelledError:
+                _log.warning("releasing the runtime that was being created; this can take a moment")
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(self._undo_assign(url, params), _CLEANUP_TIMEOUT_S)
+                raise
+            except TransportError as exc:
+                failure = str(exc)
+                await asyncio.sleep(_ASSIGN_RECHECK_S)
+                continue
+            # Colab returns 400 when the caller isn't entitled to the requested accelerator.
+            if resp.status_code == 400:
+                raise AcceleratorUnavailableError(
+                    f"Colab rejected accelerator {accelerator.value!r} — no quota or "
+                    "entitlement on this account/tier. Try a different --gpu or CPU.",
+                    accelerator=accelerator.value,
+                )
+            post = self._parse(resp)
+            if not isinstance(post, dict):
+                raise AllocationError("Unexpected assign POST response (not an object).")
+            return assignment_from_wire(post)
+        raise CapacityUnavailableError(
+            f"Colab has no {accelerator.label} runtime for this account right now ({failure}).",
+            accelerator=accelerator.value,
+        )
 
-        pre = await self._request_json("GET", url, params=params)
-        if not isinstance(pre, dict):
-            raise AllocationError("Unexpected assign GET response (not an object).")
-        # An existing assignment carries an endpoint + runtimeProxyInfo directly.
-        if "endpoint" in pre and "runtimeProxyInfo" in pre:
-            return assignment_from_wire(pre)
-
-        xsrf = pre.get("token")
-        if not xsrf:
-            raise AllocationError("Assign GET did not return an XSRF token.")
-        post_resp = await self._send("POST", url, params=params, headers={XSRF_HEADER: xsrf})
-        # Colab returns 400 when the caller isn't entitled to the requested accelerator.
-        if post_resp.status_code == 400:
-            raise AcceleratorUnavailableError(
-                f"Colab rejected accelerator {accelerator.value!r} — no quota or "
-                "entitlement on this account/tier. Try a different --gpu or CPU.",
-                accelerator=accelerator.value,
-            )
-        post = self._parse(post_resp)
-        if not isinstance(post, dict):
-            raise AllocationError("Unexpected assign POST response (not an object).")
-        return assignment_from_wire(post)
+    async def _undo_assign(self, url: str, params: dict[str, str]) -> None:
+        """Release what an abandoned assign creates, which may only appear after a while."""
+        while True:
+            with contextlib.suppress(TransportError, httpx.HTTPError):
+                found = await self._request_json("GET", url, params=params)
+                if isinstance(found, dict) and "endpoint" in found:
+                    await self.unassign(str(found["endpoint"]))
+                    return
+            await asyncio.sleep(_CLEANUP_STEP_S)
 
     async def refresh_assignment(
         self,
@@ -403,7 +485,23 @@ class ColabBackendClient:
             kwargs["content"] = content
         if timeout is not None:
             kwargs["timeout"] = timeout
-        return await self._http.request(method, url, **kwargs)
+        try:
+            return await self._http.request(method, url, **kwargs)
+        except httpx.TransportError as exc:
+            # Never include the exception's request: its headers carry the proxy token.
+            raise TransportError(
+                f"{method} {path}: the runtime did not answer ({type(exc).__name__})."
+            ) from None
+
+    async def list_kernels(self, proxy_url: str, *, proxy_token: str) -> list[dict[str, Any]]:
+        """The runtime's kernels with their ``execution_state`` and ``last_activity``."""
+        resp = await self.proxy_request(
+            "GET", proxy_url, "/api/kernels", proxy_token=proxy_token, timeout=10
+        )
+        if resp.status_code != 200:
+            raise TransportError(f"listing kernels failed: HTTP {resp.status_code}")
+        kernels: list[dict[str, Any]] = resp.json()
+        return kernels
 
     async def interrupt_kernel(self, proxy_url: str, kernel_id: str, *, proxy_token: str) -> None:
         """Interrupt the running cell on a kernel via the proxy REST API.

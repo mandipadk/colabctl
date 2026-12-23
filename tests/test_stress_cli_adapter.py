@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from colabctl.errors import CLIError
+from colabctl.errors import CLIError, FileTransferError
 from colabctl.models import Accelerator, RuntimeSpec
 from colabctl.transport.cli.adapter import ColabCliTransport
 
@@ -15,9 +15,14 @@ def _transport_with(responses: dict[str, tuple[int, str, str]]) -> ColabCliTrans
     t._probed = True  # skip the version probe
     captured: list[list[str]] = []
 
-    async def fake_run(args, *, stdin=None, timeout=None):
+    async def fake_run(args, *, stdin=None, timeout=None, on_chunk=None):
         captured.append(args)
-        return responses.get(args[0], (0, "", ""))
+        rc, out, err = responses.get(args[0], (0, "", ""))
+        if on_chunk is not None:
+            for stream, text in (("stdout", out), ("stderr", err)):
+                if text:
+                    on_chunk(stream, text)
+        return rc, out, err
 
     t._run = fake_run  # type: ignore[method-assign]
     t._captured = captured  # type: ignore[attr-defined]
@@ -114,13 +119,13 @@ async def test_execute_forwards_on_output():
 
 async def test_upload_nonzero_raises():
     t = _transport_with({"upload": (1, "", "denied")})
-    with pytest.raises(CLIError):
+    with pytest.raises(FileTransferError):
         await t.upload("s", __file__, "/remote")  # type: ignore[arg-type]
 
 
 async def test_upload_missing_sentinel_raises():
     t = _transport_with({"upload": (0, "nothing useful", "")})
-    with pytest.raises(CLIError):
+    with pytest.raises(FileTransferError):
         await t.upload("s", __file__, "/remote")  # type: ignore[arg-type]
 
 

@@ -31,10 +31,12 @@ class JobState(enum.StrEnum):
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
     UNKNOWN = "UNKNOWN"
+    #: The runtime is gone and it cannot be told whether the job had finished.
+    LOST = "LOST"
 
     @property
     def is_terminal(self) -> bool:
-        return self in {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED}
+        return self in {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED, JobState.LOST}
 
 
 class JobSpec(BaseModel):
@@ -44,7 +46,20 @@ class JobSpec(BaseModel):
     script_path: str | None = None
     requirements: list[str] = []
     accelerator: Accelerator = Accelerator.T4
+    #: Colab only: accelerators to accept instead, in order, when the first is out of stock.
+    fallback_accelerators: list[Accelerator] = []
+    #: Colab only: keep trying for this many seconds when everything asked for is out of stock.
+    wait: int | None = None
+    #: Colab only: the high-memory machine shape, where the accelerator offers one.
+    high_mem: bool = False
+    #: Colab only: the runtime releases itself after this many idle seconds (a running job
+    #: counts as activity) and/or this many seconds in total.
+    idle_timeout: int | None = None
+    max_lifetime: int | None = None
     env: dict[str, str] = {}
+    #: Detached Colab jobs only: names to copy from this machine's environment at launch (and
+    #: again on resume). Unlike ``env``, the values are never written to the job record.
+    env_passthrough: list[str] = []
     timeout: int | None = None
     name: str | None = None
     #: Prefer the interruptible/spot tier where a backend offers one (cheaper, preemptible).

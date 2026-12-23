@@ -36,6 +36,7 @@ class Capabilities(BaseModel):
     keepalive: bool = False  # can send activity intended to reduce idle reclamation
     file_transfer: bool = True
     notebook_execution: bool = False  # can run a whole .ipynb with output capture
+    self_release: bool = False  # runtimes can be told to shut themselves down (autostop)
     # Honest, machine-readable notes about limitations (e.g. the ADC keep-alive 403).
     caveats: list[str] = []
 

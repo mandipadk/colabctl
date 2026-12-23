@@ -27,7 +27,7 @@ colabctl auth status
 colabctl doctor
 ```
 
-Drive operations also need a Google Cloud quota project with the Drive API enabled. See
+The official Colab API and Drive operations need a Google Cloud quota project. See
 [Deployment and operations](deployment.md) for the exact setup.
 
 ## Python SDK
@@ -51,7 +51,7 @@ asyncio.run(main())
 
 ```bash
 colabctl run train.py --gpu A100,L4,T4
-colabctl new --gpu T4 --name experiment
+colabctl new --gpu A100,L4,T4 --wait 30m --autostop 30m --name experiment
 colabctl exec --session experiment --code "print(2**10)"
 colabctl stop experiment
 
@@ -59,21 +59,18 @@ colabctl job run train.py --backend modal --gpu A100 --req torch
 colabctl job backends
 ```
 
-## Custom Colab transport
+## Detached jobs
 
-The official CLI transport is the default. Enable the custom transport when you need its
-cross-process session and detached-job features:
+A detached job runs as its own process on the runtime, so it continues when the submitting shell
+disconnects:
 
 ```bash
-export COLABCTL_ENABLE_NATIVE=1
-colabctl --transport native new --gpu T4 --name experiment
-colabctl --transport native attach experiment
+colabctl job run train.py --detach --resumable --gpu A100,L4,T4
 ```
 
-Detached jobs continue on the same runtime after the submitting shell disconnects. A later poll
-can relaunch a resumable job after runtime loss, but the application must save and restore its
-own external checkpoint. See [Deployment and operations](deployment.md) for the complete
-limitations.
+A later poll can relaunch a resumable job after runtime loss, but the application must save and
+restore its own external checkpoint. See [Deployment and operations](deployment.md) for the
+complete limitations.
 
 ## AI agents
 

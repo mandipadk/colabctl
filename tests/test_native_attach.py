@@ -8,6 +8,7 @@ process is attachable from another, ``stop`` never silently no-ops (the v0.2 lea
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -350,3 +351,23 @@ async def test_reconnect_redials_the_kernel(state: StateStore) -> None:
     await t.execute("job1", "x=1")
     await t.reconnect("job1")
     assert kernels[0].reconnected is True
+
+
+async def test_gc_releases_only_the_agreed_endpoints(tmp_path):
+    client = FakeClient()
+    for endpoint in ("agreed", "started-since"):
+        client.assignments[endpoint] = client._make(endpoint, Accelerator.T4)
+    transport = NativeColabTransport(client=client, state=StateStore(home=tmp_path))
+    report = await transport.gc(release_orphans=True, only=["agreed"])
+    assert report.released_orphans == ["agreed"] and client.unassigned == ["agreed"]
+
+
+async def test_the_pass_is_renewed_after_the_computer_slept(tmp_path, monkeypatch):
+    client = FakeClient()
+    transport = NativeColabTransport(client=client, state=StateStore(home=tmp_path))
+    await transport.allocate(RuntimeSpec(name="s"))
+    _, first = await transport._proxy("s")
+    awake = time.time
+    monkeypatch.setattr(time, "time", lambda: awake() + 8 * 3600)  # the monotonic clock stood still
+    _, second = await transport._proxy("s")
+    assert second != first and client.refresh_calls == 1

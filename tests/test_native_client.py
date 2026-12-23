@@ -7,7 +7,11 @@ the ADC 403) so a regression is caught without a live Colab account.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+
+import httpx
+import pytest
 
 from colabctl.models import Accelerator, Variant
 from colabctl.transport.native import client
@@ -106,3 +110,29 @@ def test_coerce_variant_handles_unknowns():
     assert client._coerce_variant("GPU") is Variant.GPU
     assert client._coerce_variant(99) is Variant.DEFAULT
     assert client._coerce_variant(None) is Variant.DEFAULT
+
+
+async def test_an_interrupted_assign_releases_what_it_may_have_created(monkeypatch):
+    monkeypatch.setattr(client, "_CLEANUP_STEP_S", 0.0)
+    released = []
+    created = {"yes": False, "looks": 0}
+
+    def server(request: httpx.Request) -> httpx.Response:
+        if "unassign" in request.url.path:
+            if request.method == "POST":
+                released.append(request.url.path)
+            return httpx.Response(200, json={"token": "x"})
+        if request.method == "POST":
+            created["yes"] = True
+            raise asyncio.CancelledError
+        created["looks"] += created["yes"]  # it appears a while after the request
+        found = {"endpoint": "cpu-1"} if created["looks"] > 2 else {"token": "xsrf"}
+        return httpx.Response(200, json=found)
+
+    async def token() -> str:
+        return "t"
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(server))
+    with pytest.raises(asyncio.CancelledError):
+        await client.ColabBackendClient(http, token_provider=token).assign()
+    assert len(released) == 1 and "cpu-1" in released[0]
